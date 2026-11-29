@@ -542,12 +542,26 @@ def format_open_document_labels(
     return out
 
 
+def compute_visible_material_counts(
+    scene: SceneData,
+    visible_obj_ids: Set[int],
+) -> Dict[int, int]:
+    """Count how many visible objects use each material ID."""
+    counts: Dict[int, int] = {}
+    for obj in scene.objects:
+        if obj.id not in visible_obj_ids:
+            continue
+        for mid in set(obj.material_ids):
+            counts[mid] = counts.get(mid, 0) + 1
+    return counts
+
+
 def extract_material_uv_edges(
     scene: SceneData,
     mat_id: int,
     removed_obj_ids: Optional[Set[int]] = None,
 ) -> List[Tuple[float, float, float, float]]:
-    """Extract (u0, v0, u1, v1) UV wireframe segments for a material across active objects."""
+    """Extract (u0, v0, u1, v1) UV wireframe segments for a material, excluding removed/hidden objects."""
     removed = removed_obj_ids or set()
     edges: List[Tuple[float, float, float, float]] = []
 

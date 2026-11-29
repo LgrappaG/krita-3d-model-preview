@@ -25,6 +25,7 @@ from krita_3d_bridge.mesh_data import (  # noqa: E402
     compute_tile_grid,
     compute_union_bounds_rect,
     compute_viewport_target_size,
+    compute_visible_material_counts,
     expand_mirrored_rects,
     extract_material_uv_edges,
     fast_strip_crc,
@@ -301,6 +302,24 @@ class MeshDataAndGLTests(unittest.TestCase):
             self.assertIsNone(load_model_preset(model_path, presets_dir=tmp))
             self.assertTrue(delete_model_preset(model_path, presets_dir=tmp))
             self.assertFalse(delete_model_preset(model_path, presets_dir=tmp))
+
+    def test_compute_visible_material_counts(self) -> None:
+        scene = SceneData(
+            file_name="avatar.fbx",
+            materials=[
+                MaterialSlotData(id=0, name="body_skin"),
+                MaterialSlotData(id=1, name="body_eyes"),
+                MaterialSlotData(id=2, name="hair_main"),
+            ],
+            objects=[
+                ObjectData(id=10, name="Body", triangle_count=2, material_ids=[0, 1, 0], chunks=[]),
+                ObjectData(id=11, name="Hair", triangle_count=2, material_ids=[2, 0], chunks=[]),
+            ],
+        )
+        self.assertEqual(compute_visible_material_counts(scene, {10, 11}), {0: 2, 1: 1, 2: 1})
+        # Only Body visible -> Hair material hidden and shared count drops to 1
+        self.assertEqual(compute_visible_material_counts(scene, {10}), {0: 1, 1: 1})
+        self.assertEqual(compute_visible_material_counts(scene, set()), {})
 
 
 if __name__ == "__main__":

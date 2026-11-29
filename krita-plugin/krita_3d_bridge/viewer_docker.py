@@ -11,6 +11,7 @@ from .krita_sync import KritaSyncManager
 from .mesh_data import (
     ObjectData,
     SceneData,
+    compute_visible_material_counts,
     extract_material_uv_edges,
     load_model_via_helper,
 )
@@ -87,6 +88,9 @@ class _MaterialBinding:
 @dataclass
 class _MaterialCardRefs:
     mat_id: int
+    name_lower: str
+    container: QWidget
+    count_label: QLabel
     combo: QComboBox
     em_combo: QComboBox
     em_strength_combo: QComboBox
@@ -333,12 +337,31 @@ class Krita3DViewerDocker(DockWidget):
         top.addWidget(reset_preset_btn)
         layout.addLayout(top)
 
+        flt = QHBoxLayout()
+        flt.setSpacing(4)
+        self._mat_filter = QLineEdit()
+        self._mat_filter.setPlaceholderText("Filter materials...")
+        self._mat_filter.textChanged.connect(self._apply_material_filter)
+
+        self._mat_visible_only_chk = QCheckBox("Visible Only")
+        self._mat_visible_only_chk.setFocusPolicy(NO_FOCUS)
+        self._mat_visible_only_chk.setChecked(True)
+        self._mat_visible_only_chk.setToolTip("Show only materials used by checked objects in Objects tab")
+        self._mat_visible_only_chk.toggled.connect(self._apply_material_filter)
+
+        flt.addWidget(self._mat_filter, 1)
+        flt.addWidget(self._mat_visible_only_chk)
+        layout.addLayout(flt)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self._mat_list_host = QWidget()
         self._mat_list_layout = QVBoxLayout(self._mat_list_host)
         self._mat_list_layout.setContentsMargins(2, 2, 2, 2)
         self._mat_list_layout.setSpacing(6)
+        self._mat_empty_label = QLabel("No visible materials.")
+        self._mat_empty_label.hide()
+        self._mat_list_layout.addWidget(self._mat_empty_label)
         self._mat_list_layout.addStretch(1)
         scroll.setWidget(self._mat_list_host)
         layout.addWidget(scroll, 1)
@@ -448,8 +471,8 @@ class Krita3DViewerDocker(DockWidget):
         self._viewport.set_scene(scene)
         self._rebuild_objects_list(scene)
         self._rebuild_materials_list(scene)
-        self._rebuild_blendshape_objects(scene)
         preset_loaded = self._apply_saved_preset(scene)
+        self._sync_visibility_dependent_tabs()
         self._update_watched_docs()
 
         total_tris = sum(o.triangle_count for o in scene.objects)
@@ -519,8 +542,21 @@ class Krita3DViewerDocker(DockWidget):
             matches = (not q) or (q in row.name)
             row.container.setVisible((not row.removed) and matches)
 
+    def _get_visible_object_ids(self) -> Set[int]:
+        return {
+            oid
+            for oid, row in self._obj_rows.items()
+            if (not row.removed) and row.visible_chk.isChecked()
+        }
+
+    def _sync_visibility_dependent_tabs(self) -> None:
+        self._apply_material_filter()
+        if self._scene is not None:
+            self._rebuild_blendshape_objects(self._scene, preserve_selection=True)
+
     def _on_object_visibility_toggled(self, obj_id: int, checked: bool) -> None:
         self._viewport.set_object_visible(obj_id, checked)
+        self._sync_visibility_dependent_tabs()
         self._schedule_preset_save()
 
     def _on_solo_object(self, obj_id: int) -> None:
@@ -530,6 +566,7 @@ class Krita3DViewerDocker(DockWidget):
                 row.visible_chk.blockSignals(True)
                 row.visible_chk.setChecked(oid == obj_id)
                 row.visible_chk.blockSignals(False)
+        self._sync_visibility_dependent_tabs()
         self._schedule_preset_save()
 
     def _on_remove_object(self, obj_id: int) -> None:
@@ -538,6 +575,7 @@ class Krita3DViewerDocker(DockWidget):
         if row is not None:
             row.removed = True
             row.container.setVisible(False)
+        self._sync_visibility_dependent_tabs()
         self._schedule_preset_save()
 
     def _on_show_all_objects(self) -> None:
@@ -547,6 +585,7 @@ class Krita3DViewerDocker(DockWidget):
                 row.visible_chk.blockSignals(True)
                 row.visible_chk.setChecked(True)
                 row.visible_chk.blockSignals(False)
+        self._sync_visibility_dependent_tabs()
         self._schedule_preset_save()
 
     def _on_restore_all_objects(self) -> None:
@@ -557,6 +596,7 @@ class Krita3DViewerDocker(DockWidget):
             row.visible_chk.setChecked(True)
             row.visible_chk.blockSignals(False)
         self._apply_object_filter(self._obj_filter.text())
+        self._sync_visibility_dependent_tabs()
         self._schedule_preset_save()
 
     # --- Materials & Manual Texture Assignment ---
@@ -654,6 +694,9 @@ class Krita3DViewerDocker(DockWidget):
             self._mat_list_layout.addWidget(card)
             self._mat_cards[mat.id] = _MaterialCardRefs(
                 mat_id=mat.id,
+                name_lower=mat.name.lower(),
+                container=card,
+                count_label=cnt_lbl,
                 combo=combo,
                 em_combo=em_combo,
                 em_strength_combo=em_strength_combo,
@@ -661,8 +704,35 @@ class Krita3DViewerDocker(DockWidget):
                 alpha_clip_chk=ac_chk,
             )
 
+        self._mat_empty_label = QLabel("No visible materials.")
+        self._mat_empty_label.hide()
+        self._mat_list_layout.addWidget(self._mat_empty_label)
         self._mat_list_layout.addStretch(1)
         self._refresh_material_combos()
+        self._apply_material_filter()
+
+    def _apply_material_filter(self, *_args) -> None:
+        if self._scene is None or not self._mat_cards:
+            return
+        visible_ids = self._get_visible_object_ids()
+        vis_counts = compute_visible_material_counts(self._scene, visible_ids)
+        q = self._mat_filter.text().strip().lower()
+        visible_only = self._mat_visible_only_chk.isChecked()
+
+        shown = 0
+        for mat_id, card in self._mat_cards.items():
+            vc = vis_counts.get(mat_id, 0)
+            card.count_label.setText(
+                "1 obj" if vc == 1 else f"{vc} objs" if vc > 0 else "hidden"
+            )
+            matches_q = (not q) or (q in card.name_lower)
+            matches_vis = (not visible_only) or (vc > 0)
+            show_card = matches_q and matches_vis
+            card.container.setVisible(show_card)
+            if show_card:
+                shown += 1
+
+        self._mat_empty_label.setVisible(shown == 0)
 
     def _populate_tex_combo(
         self,
@@ -860,8 +930,12 @@ class Krita3DViewerDocker(DockWidget):
             self._set_status_error("UV Layer requires an 8-bit RGBA Krita document.")
             return
 
-        removed_ids = {row.obj_id for row in self._obj_rows.values() if row.removed}
-        edges = extract_material_uv_edges(self._scene, mat_id, removed_obj_ids=removed_ids)
+        excluded_ids = {
+            row.obj_id
+            for row in self._obj_rows.values()
+            if row.removed or not row.visible_chk.isChecked()
+        }
+        edges = extract_material_uv_edges(self._scene, mat_id, removed_obj_ids=excluded_ids)
         if not edges:
             self._set_status_error("No UV wireframe edges found for this material.")
             return
@@ -1217,14 +1291,35 @@ class Krita3DViewerDocker(DockWidget):
 
     # --- Blendshapes ---
 
-    def _rebuild_blendshape_objects(self, scene: SceneData) -> None:
+    def _rebuild_blendshape_objects(
+        self, scene: SceneData, preserve_selection: bool = False
+    ) -> None:
+        prev_obj_id = self._bs_obj_combo.currentData() if preserve_selection else None
+        had_rows = bool(self._bs_rows)
+        visible_ids = self._get_visible_object_ids()
+
         self._bs_obj_combo.blockSignals(True)
         self._bs_obj_combo.clear()
+        selected_idx = 0
         for obj in scene.objects:
-            if obj.blendshapes:
+            if obj.blendshapes and obj.id in visible_ids:
+                idx = self._bs_obj_combo.count()
                 self._bs_obj_combo.addItem(f"{obj.name} ({len(obj.blendshapes)})", obj.id)
+                if preserve_selection and obj.id == prev_obj_id:
+                    selected_idx = idx
+        if self._bs_obj_combo.count() > 0:
+            self._bs_obj_combo.setCurrentIndex(selected_idx)
         self._bs_obj_combo.blockSignals(False)
-        self._rebuild_blendshape_sliders()
+
+        new_obj_id = self._bs_obj_combo.currentData()
+        needs_slider_rebuild = (
+            (not preserve_selection)
+            or (new_obj_id != prev_obj_id)
+            or (new_obj_id is None and had_rows)
+            or (new_obj_id is not None and not had_rows)
+        )
+        if needs_slider_rebuild:
+            self._rebuild_blendshape_sliders()
 
     def _get_selected_bs_object(self) -> Optional[ObjectData]:
         if self._scene is None or self._bs_obj_combo.count() == 0:
@@ -1244,7 +1339,12 @@ class Krita3DViewerDocker(DockWidget):
 
         obj = self._get_selected_bs_object()
         if obj is None or not obj.blendshapes:
-            lbl = QLabel("No blendshapes on loaded model.")
+            msg = (
+                "No blendshapes on visible objects."
+                if self._scene is not None
+                else "No blendshapes on loaded model."
+            )
+            lbl = QLabel(msg)
             self._bs_list_layout.addWidget(lbl)
             self._bs_list_layout.addStretch(1)
             return
