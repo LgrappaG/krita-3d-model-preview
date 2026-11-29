@@ -21,6 +21,7 @@ from .qt_compat import (
     IMAGE_FORMAT_ARGB32,
     NO_FOCUS,
     PAINTER_ANTIALIASING,
+    QApplication,
     QCheckBox,
     QColor,
     QComboBox,
@@ -135,6 +136,10 @@ class Krita3DViewerDocker(DockWidget):
         self._sync.syncFinished.connect(self._on_krita_sync_finished)
         self._sync.syncRequested.connect(self._on_krita_image_synced)
         self._sync.documentsChanged.connect(self._refresh_material_combos)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._on_app_quit)
 
         root = QWidget(self)
         root_layout = QVBoxLayout(root)
@@ -261,6 +266,7 @@ class Krita3DViewerDocker(DockWidget):
         vp.glError.connect(self._set_status_error)
         vp.visibilityChanged.connect(self._sync.on_visibility_changed)
         vp.lightChanged.connect(self._schedule_preset_save)
+        vp.contextReinitialized.connect(self._on_viewport_context_reinitialized)
         return vp
 
     def _build_objects_tab(self) -> QWidget:
@@ -1513,6 +1519,23 @@ class Krita3DViewerDocker(DockWidget):
 
         QTimer.singleShot(50, lambda: self._sync.sync_all_watched_now(force=True))
 
+    def _on_viewport_context_reinitialized(self) -> None:
+        if self._scene is None:
+            return
+        for mat_id, binding in self._mat_bindings.items():
+            self._viewport.set_material_flags(
+                mat_id, binding.double_sided, binding.alpha_clip, binding.em_strength
+            )
+            if binding.kind == "krita" and binding.source:
+                self._viewport.bind_material_to_doc(mat_id, binding.source)
+            if binding.em_kind == "krita" and binding.em_source:
+                self._viewport.bind_material_emission_doc(mat_id, binding.em_source)
+        for mat_id, img in self._mat_images.items():
+            self._viewport.set_material_image(mat_id, img)
+        for mat_id, em_img in self._mat_em_images.items():
+            self._viewport.set_material_emission_image(mat_id, em_img)
+        QTimer.singleShot(50, lambda: self._sync.sync_all_watched_now(force=True))
+
     def _set_status_info(self, text: str) -> None:
         self._status_label.setStyleSheet("")
         self._status_label.setText(text)
@@ -1525,10 +1548,17 @@ class Krita3DViewerDocker(DockWidget):
         if self._preset_save_timer.isActive():
             self._preset_save_timer.stop()
             self._save_current_preset()
+        # Closing a QDockWidget only hides it; keep GL & sync alive for reopen.
+        self._sync.pause()
+        super().closeEvent(event)
+
+    def _on_app_quit(self) -> None:
+        if self._preset_save_timer.isActive():
+            self._preset_save_timer.stop()
+            self._save_current_preset()
         self._load_seq += 1
         for worker in list(self._active_workers):
             worker.wait(2000)
         self._active_workers.clear()
         self._sync.shutdown()
         self._viewport.cleanup_gl()
-        super().closeEvent(event)

@@ -70,7 +70,6 @@ from .qt_compat import (
     QApplication,
     QImage,
     QMatrix4x4,
-    QMdiArea,
     QOpenGLBuffer,
     QOpenGLContext,
     QOpenGLFramebufferObject,
@@ -87,11 +86,6 @@ from .qt_compat import (
     pyqtSignal,
 )
 
-try:
-    from krita import Krita as _KritaApp
-except Exception:  # pragma: no cover - standalone test fallback
-    _KritaApp = None
-
 
 def _event_pos(event) -> QPoint:
     if hasattr(event, "position"):
@@ -99,35 +93,25 @@ def _event_pos(event) -> QPoint:
     return event.pos()
 
 
-def restore_krita_canvas_focus() -> None:
-    """Return Qt keyboard/tablet focus to Krita's active tab canvas widget.
+def clear_dock_focus(widget: QWidget) -> None:
+    """Clear focus only if a widget inside our own dock holds focus (e.g. a filter input).
 
-    Scopes lookup to QMdiArea.activeSubWindow() so inactive document tabs
-    are never activated when returning focus to the canvas.
+    Never calls setFocus() on Krita's QMdiArea or canvas subwindows, preventing any
+    possibility of Qt switching between open document tabs.
     """
-    if _KritaApp is None:
-        return
     try:
-        win = _KritaApp.instance().activeWindow()
-        qwin = win.qwindow() if win is not None else None
-        if qwin is None:
-            return
-        mdi = qwin.findChild(QMdiArea)
-        if mdi is None:
-            return
-        sub = mdi.activeSubWindow()
-        if sub is None:
-            return
         focused = QApplication.focusWidget()
-        for w in sub.findChildren(QWidget):
-            try:
-                if w.isVisible() and "canvas" in w.metaObject().className().lower():
-                    if focused is w:
-                        return
-                    w.setFocus()
-                    return
-            except Exception:
-                continue
+        if focused is None:
+            return
+        dock: QWidget = widget
+        parent = widget.parentWidget()
+        while parent is not None:
+            dock = parent
+            if "dock" in parent.metaObject().className().lower():
+                break
+            parent = parent.parentWidget()
+        if focused is dock or dock.isAncestorOf(focused):
+            focused.clearFocus()
     except Exception:
         pass
 
@@ -330,6 +314,7 @@ class ViewportGLWidget(QOpenGLWidget):
     glError = pyqtSignal(str)
     visibilityChanged = pyqtSignal(bool)
     lightChanged = pyqtSignal()
+    contextReinitialized = pyqtSignal()
 
     def __init__(self, parent=None, msaa_samples: int = 0) -> None:
         super().__init__(parent)
@@ -353,10 +338,13 @@ class ViewportGLWidget(QOpenGLWidget):
         self._grid_vertex_count = 0
         self._scale_fbo: Optional[QOpenGLFramebufferObject] = None
         self._gl_ready = False
+        self._had_gl_context = False
+        self._bound_ctx: Optional[QOpenGLContext] = None
 
         self._objects: List[_ObjectGL] = []
         self._sorted_chunks: List[Tuple[_ObjectGL, _ChunkGL]] = []
         self._pending_scene: Optional[SceneData] = None
+        self._last_scene: Optional[SceneData] = None
         self._pending_snapshot: Optional[ViewportSnapshot] = None
         self._textures: Dict[int, QOpenGLTexture] = {}
         self._raw_textures: Dict[int, _RawTextureGL] = {}
@@ -488,6 +476,7 @@ class ViewportGLWidget(QOpenGLWidget):
         self.update()
 
     def set_scene(self, scene: SceneData) -> None:
+        self._last_scene = scene
         self._material_flags = {m.id: _MaterialFlags() for m in scene.materials}
         self._pending_images.clear()
         self._pending_em_images.clear()
@@ -860,17 +849,41 @@ class ViewportGLWidget(QOpenGLWidget):
         finally:
             self.doneCurrent()
 
-    def cleanup_gl(self) -> None:
+    def _on_context_about_to_be_destroyed(self) -> None:
+        if self._objects and self._pending_snapshot is None:
+            self._pending_snapshot = self.export_snapshot()
+        self.cleanup_gl(preserve_bindings=True)
+
+    def cleanup_gl(self, preserve_bindings: bool = False) -> None:
         if not self._gl_ready:
             return
-        self.makeCurrent()
+        ctx = self.context()
+        made_current = False
+        if ctx is not None and ctx.isValid():
+            try:
+                self.makeCurrent()
+                made_current = True
+            except Exception:
+                made_current = False
         try:
-            self._dispose_scene_gl()
-            if self._scale_fbo is not None:
+            if made_current:
+                self._dispose_scene_gl(preserve_bindings=preserve_bindings)
+                if self._scale_fbo is not None:
+                    self._scale_fbo = None
+                for buf in (self._grid_vbo, self._grid_ibo, self._quad_vbo, self._quad_ibo):
+                    if buf is not None:
+                        buf.destroy()
+            else:
+                self._textures.clear()
+                self._em_textures.clear()
+                self._raw_textures.clear()
+                self._doc_textures.clear()
+                if not preserve_bindings:
+                    self._mat_to_doc.clear()
+                    self._mat_to_em_doc.clear()
+                self._objects.clear()
+                self._sorted_chunks.clear()
                 self._scale_fbo = None
-            for buf in (self._grid_vbo, self._grid_ibo, self._quad_vbo, self._quad_ibo):
-                if buf is not None:
-                    buf.destroy()
             self._grid_vbo = None
             self._grid_ibo = None
             self._quad_vbo = None
@@ -879,13 +892,23 @@ class ViewportGLWidget(QOpenGLWidget):
             self._line_prog = None
             self._quad_prog = None
         finally:
-            self.doneCurrent()
+            if made_current:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
         self._gl_ready = False
 
     # --- QOpenGLWidget overrides ---
 
     def initializeGL(self) -> None:
         ctx = QOpenGLContext.currentContext()
+        if ctx is not None and ctx is not self._bound_ctx:
+            self._bound_ctx = ctx
+            try:
+                ctx.aboutToBeDestroyed.connect(self._on_context_about_to_be_destroyed)
+            except Exception:
+                pass
         is_gles = ctx.isOpenGLES() if ctx is not None else True
         try:
             self._gl = create_gl_backend(is_gles=is_gles)
@@ -938,11 +961,15 @@ class ViewportGLWidget(QOpenGLWidget):
         self._init_grid_vbo()
         self._init_quad_vbo()
         self._gl_ready = True
+        was_recreated = self._had_gl_context
+        self._had_gl_context = True
 
         if self._pending_scene is not None:
             scene = self._pending_scene
             self._pending_scene = None
             self._upload_scene_gl(scene)
+        elif self._last_scene is not None:
+            self._upload_scene_gl(self._last_scene)
 
         if self._pending_snapshot is not None:
             snap = self._pending_snapshot
@@ -960,6 +987,9 @@ class ViewportGLWidget(QOpenGLWidget):
             self._pending_em_images.clear()
             for mat_id, img in pending_em.items():
                 self._upload_emission_texture_gl(mat_id, img)
+
+        if was_recreated:
+            self.contextReinitialized.emit()
 
     def resizeGL(self, w: int, h: int) -> None:
         if self._gl is None:
@@ -1432,7 +1462,7 @@ class ViewportGLWidget(QOpenGLWidget):
             arr = (ctypes.c_uint * 1)(raw_tex.tex_id)
             self._gl.glDeleteTextures(1, arr)
 
-    def _dispose_scene_gl(self) -> None:
+    def _dispose_scene_gl(self, preserve_bindings: bool = False) -> None:
         for tex in self._textures.values():
             tex.destroy()
         self._textures.clear()
@@ -1448,8 +1478,9 @@ class ViewportGLWidget(QOpenGLWidget):
                 self._gl.glDeleteTextures(len(ids), arr)
         self._raw_textures.clear()
         self._doc_textures.clear()
-        self._mat_to_doc.clear()
-        self._mat_to_em_doc.clear()
+        if not preserve_bindings:
+            self._mat_to_doc.clear()
+            self._mat_to_em_doc.clear()
         for obj in self._objects:
             for ch in obj.chunks:
                 ch.vbo.destroy()
@@ -1505,7 +1536,7 @@ class ViewportGLWidget(QOpenGLWidget):
             self.update()
         if prev_mode == "light":
             self.lightChanged.emit()
-        restore_krita_canvas_focus()
+        clear_dock_focus(self)
 
     def mousePressEvent(self, event) -> None:
         self._start_pointer_drag(_event_pos(event), event.button(), event.modifiers())
@@ -1522,7 +1553,7 @@ class ViewportGLWidget(QOpenGLWidget):
     def mouseDoubleClickEvent(self, event) -> None:
         self.reset_camera()
         event.accept()
-        restore_krita_canvas_focus()
+        clear_dock_focus(self)
 
     def wheelEvent(self, event) -> None:
         steps = event.angleDelta().y() / 120.0
@@ -1556,6 +1587,7 @@ class ViewportGLWidget(QOpenGLWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.visibilityChanged.emit(True)
+        self.update()
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)

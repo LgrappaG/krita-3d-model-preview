@@ -218,9 +218,18 @@ class KritaSyncManager(QObject):
         self._visibility_widget = widget
 
     def on_visibility_changed(self, visible: bool) -> None:
-        if visible and self._dirty_while_hidden and self._auto_sync and self._watched_doc_ids:
-            self._dirty_while_hidden = False
-            self.sync_all_watched_now(force=False)
+        if visible:
+            self._install_input_filter()
+            if self._dirty_while_hidden and self._auto_sync and self._watched_doc_ids:
+                self._dirty_while_hidden = False
+                self.sync_all_watched_now(force=False)
+
+    def pause(self) -> None:
+        """Pause sync timers when the dock is closed/hidden without tearing down watchers."""
+        self._debounce_timer.stop()
+        self._strip_timer.stop()
+        if self._watched_doc_ids:
+            self._dirty_while_hidden = True
 
     def _is_viewport_visible(self) -> bool:
         if self._visibility_widget is None:
