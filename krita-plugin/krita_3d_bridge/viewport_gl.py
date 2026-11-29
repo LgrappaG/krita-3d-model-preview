@@ -70,6 +70,7 @@ from .qt_compat import (
     QApplication,
     QImage,
     QMatrix4x4,
+    QMdiArea,
     QOpenGLBuffer,
     QOpenGLContext,
     QOpenGLFramebufferObject,
@@ -99,10 +100,10 @@ def _event_pos(event) -> QPoint:
 
 
 def restore_krita_canvas_focus() -> None:
-    """Return Qt keyboard/tablet focus to Krita's active canvas widget.
+    """Return Qt keyboard/tablet focus to Krita's active tab canvas widget.
 
-    Prevents QOpenGLWidget interactions from leaving focus trapped in the dock,
-    which can drop Krita back to integer mouse coordinates until a zoom event.
+    Scopes lookup to QMdiArea.activeSubWindow() so inactive document tabs
+    are never activated when returning focus to the canvas.
     """
     if _KritaApp is None:
         return
@@ -111,9 +112,18 @@ def restore_krita_canvas_focus() -> None:
         qwin = win.qwindow() if win is not None else None
         if qwin is None:
             return
-        for w in qwin.findChildren(QWidget):
+        mdi = qwin.findChild(QMdiArea)
+        if mdi is None:
+            return
+        sub = mdi.activeSubWindow()
+        if sub is None:
+            return
+        focused = QApplication.focusWidget()
+        for w in sub.findChildren(QWidget):
             try:
                 if w.isVisible() and "canvas" in w.metaObject().className().lower():
+                    if focused is w:
+                        return
                     w.setFocus()
                     return
             except Exception:
@@ -1525,7 +1535,6 @@ class ViewportGLWidget(QOpenGLWidget):
         if self._drag_mode != "none":
             self._drag_mode = "none"
             self.update()
-        restore_krita_canvas_focus()
         super().leaveEvent(event)
 
     def tabletEvent(self, event) -> None:
