@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Zero-lag interruptible Brush Dirty-Rect + 2D Tile fallback Krita document sync manager."""
 
+import os
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
@@ -16,6 +17,7 @@ from .mesh_data import (
     compute_union_bounds_rect,
     expand_mirrored_rects,
     fast_strip_crc,
+    format_open_document_labels,
     merge_overlapping_rects,
 )
 from .qt_compat import (
@@ -57,7 +59,11 @@ def document_stable_id(doc) -> str:
     file_name = doc.fileName()
     if file_name:
         return str(file_name)
-    return f"unsaved:{doc.name()}:{id(doc)}"
+    try:
+        uid = doc.rootNode().uniqueId()
+        return f"unsaved:{uid.toString() if hasattr(uid, 'toString') else uid}"
+    except Exception:
+        return f"unsaved:{doc.name()}:{id(doc)}"
 
 
 def _scaled_dimensions(w: int, h: int, max_dim: int) -> Tuple[int, int]:
@@ -280,17 +286,21 @@ class KritaSyncManager(QObject):
             self._strip_timer.stop()
 
     def list_open_documents(self) -> List[Tuple[str, str, int, int]]:
-        docs: List[Tuple[str, str, int, int]] = []
+        raw_docs: List[Tuple[str, str, str, int, int]] = []
         for doc in Krita.instance().documents():
-            docs.append(
+            raw_docs.append(
                 (
                     document_stable_id(doc),
-                    str(doc.name() or "Untitled"),
+                    str(doc.fileName() or ""),
+                    str(doc.name() or ""),
                     int(doc.width()),
                     int(doc.height()),
                 )
             )
-        return docs
+        return format_open_document_labels(raw_docs)
+
+    def find_document_by_id(self, doc_id: str):
+        return self._find_doc(doc_id)
 
     def _find_doc(self, doc_id: str):
         for doc in Krita.instance().documents():

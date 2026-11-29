@@ -3,16 +3,25 @@
 
 import os
 from dataclasses import dataclass
-from typing import Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
-from krita import DockWidget
+from krita import DockWidget, Krita
 
 from .krita_sync import KritaSyncManager
-from .mesh_data import ObjectData, SceneData, load_model_via_helper
+from .mesh_data import (
+    ObjectData,
+    SceneData,
+    extract_material_uv_edges,
+    load_model_via_helper,
+)
+from .presets import delete_model_preset, load_model_preset, save_model_preset
 from .qt_compat import (
     HORIZONTAL_ORIENTATION,
+    IMAGE_FORMAT_ARGB32,
     NO_FOCUS,
+    PAINTER_ANTIALIASING,
     QCheckBox,
+    QColor,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -20,6 +29,9 @@ from .qt_compat import (
     QImage,
     QLabel,
     QLineEdit,
+    QLineF,
+    QPainter,
+    QPen,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -31,12 +43,13 @@ from .qt_compat import (
     QWidget,
     VERTICAL_ORIENTATION,
     pyqtSignal,
+    qimage_argb32_tight_bytes,
 )
 from .viewport_gl import ViewportGLWidget
 
 
 class _ModelLoadWorker(QThread):
-    loaded = pyqtSignal(object)
+    loaded = pyqtSignal(str, object)
     failed = pyqtSignal(str)
 
     def __init__(self, path: str, parent=None) -> None:
@@ -46,7 +59,7 @@ class _ModelLoadWorker(QThread):
     def run(self) -> None:
         try:
             scene = load_model_via_helper(self._path)
-            self.loaded.emit(scene)
+            self.loaded.emit(self._path, scene)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -66,12 +79,17 @@ class _MaterialBinding:
     source: str = ""  # doc_id or file_path
     double_sided: bool = False
     alpha_clip: bool = False
+    em_kind: str = "none"  # "none" | "krita" | "file"
+    em_source: str = ""
+    em_strength: float = 1.0
 
 
 @dataclass
 class _MaterialCardRefs:
     mat_id: int
     combo: QComboBox
+    em_combo: QComboBox
+    em_strength_combo: QComboBox
     double_sided_chk: QCheckBox
     alpha_clip_chk: QCheckBox
 
@@ -95,11 +113,18 @@ class Krita3DViewerDocker(DockWidget):
         self._mat_bindings: Dict[int, _MaterialBinding] = {}
         self._mat_cards: Dict[int, _MaterialCardRefs] = {}
         self._mat_images: Dict[int, QImage] = {}
+        self._mat_em_images: Dict[int, QImage] = {}
         self._bs_rows: Dict[int, _BlendShapeRowRefs] = {}
         self._bs_weights_by_obj: Dict[int, Dict[int, float]] = {}
         self._populating_combos = False
+        self._restoring_preset = False
+        self._current_model_path = ""
         self._load_seq = 0
         self._active_workers: Set[_ModelLoadWorker] = set()
+
+        self._preset_save_timer = QTimer(self)
+        self._preset_save_timer.setSingleShot(True)
+        self._preset_save_timer.timeout.connect(self._save_current_preset)
 
         self._sync = KritaSyncManager(parent=self, ignored_widget=self)
         self._sync.rectsBatchUpdated.connect(self._on_krita_rects_batch_updated)
@@ -121,10 +146,26 @@ class Krita3DViewerDocker(DockWidget):
 
         self._shade_combo = QComboBox()
         self._shade_combo.setFocusPolicy(NO_FOCUS)
+        self._shade_combo.setToolTip("Shading mode (Alt+Drag viewport to rotate light)")
         self._shade_combo.addItem("Unlit", 0)
-        self._shade_combo.addItem("Lit", 1)
-        self._shade_combo.addItem("Clay", 2)
+        self._shade_combo.addItem("Toon (VRC)", 1)
+        self._shade_combo.addItem("Lit", 2)
+        self._shade_combo.addItem("Clay", 3)
         self._shade_combo.currentIndexChanged.connect(self._on_shade_changed)
+
+        self._night_btn = QPushButton("Night")
+        self._night_btn.setFocusPolicy(NO_FOCUS)
+        self._night_btn.setCheckable(True)
+        self._night_btn.setToolTip("Dim ambient light to preview emission glow")
+        self._night_btn.toggled.connect(self._on_night_toggled)
+
+        self._bg_combo = QComboBox()
+        self._bg_combo.setFocusPolicy(NO_FOCUS)
+        self._bg_combo.setToolTip("Viewport background tone")
+        self._bg_combo.addItem("BG: Dark", "dark")
+        self._bg_combo.addItem("BG: Gray", "gray")
+        self._bg_combo.addItem("BG: Light", "light")
+        self._bg_combo.currentIndexChanged.connect(self._on_bg_changed)
 
         self._wire_btn = QPushButton("Wire")
         self._wire_btn.setFocusPolicy(NO_FOCUS)
@@ -139,6 +180,8 @@ class Krita3DViewerDocker(DockWidget):
 
         bar1.addWidget(self._load_btn)
         bar1.addWidget(self._shade_combo)
+        bar1.addWidget(self._night_btn)
+        bar1.addWidget(self._bg_combo)
         bar1.addWidget(self._wire_btn)
         bar1.addWidget(self._grid_btn)
         root_layout.addLayout(bar1)
@@ -213,6 +256,7 @@ class Krita3DViewerDocker(DockWidget):
         vp.modelDropped.connect(self.load_model_from_path)
         vp.glError.connect(self._set_status_error)
         vp.visibilityChanged.connect(self._sync.on_visibility_changed)
+        vp.lightChanged.connect(self._schedule_preset_save)
         return vp
 
     def _build_objects_tab(self) -> QWidget:
@@ -278,9 +322,15 @@ class Krita3DViewerDocker(DockWidget):
         refresh_docs_btn.setToolTip("Refresh open Krita documents")
         refresh_docs_btn.clicked.connect(self._refresh_material_combos)
 
+        reset_preset_btn = QPushButton("Reset Preset")
+        reset_preset_btn.setFocusPolicy(NO_FOCUS)
+        reset_preset_btn.setToolTip("Delete saved preset for current model")
+        reset_preset_btn.clicked.connect(self._on_reset_preset)
+
         top.addWidget(self._sync_mode_combo, 1)
         top.addWidget(sync_now_btn)
         top.addWidget(refresh_docs_btn)
+        top.addWidget(reset_preset_btn)
         layout.addLayout(top)
 
         scroll = QScrollArea()
@@ -364,7 +414,7 @@ class Krita3DViewerDocker(DockWidget):
 
         worker = _ModelLoadWorker(path, self)
         self._active_workers.add(worker)
-        worker.loaded.connect(lambda scene, s=seq: self._on_model_loaded(s, scene))
+        worker.loaded.connect(lambda model_path, scene, s=seq: self._on_model_loaded(s, model_path, scene))
         worker.failed.connect(lambda err, s=seq: self._on_model_load_failed(s, err))
         worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
         worker.start()
@@ -379,12 +429,14 @@ class Krita3DViewerDocker(DockWidget):
         self._load_btn.setEnabled(True)
         self._set_status_error(f"Failed to load model: {err}")
 
-    def _on_model_loaded(self, seq: int, scene: SceneData) -> None:
+    def _on_model_loaded(self, seq: int, model_path: str, scene: SceneData) -> None:
         if seq != self._load_seq:
             return
         self._load_btn.setEnabled(True)
+        self._current_model_path = model_path
         self._scene = scene
         self._mat_images.clear()
+        self._mat_em_images.clear()
         self._bs_weights_by_obj = {
             obj.id: {
                 bs.index: bs.default_weight
@@ -397,13 +449,15 @@ class Krita3DViewerDocker(DockWidget):
         self._rebuild_objects_list(scene)
         self._rebuild_materials_list(scene)
         self._rebuild_blendshape_objects(scene)
+        preset_loaded = self._apply_saved_preset(scene)
         self._update_watched_docs()
 
         total_tris = sum(o.triangle_count for o in scene.objects)
         total_bs = sum(len(o.blendshapes) for o in scene.objects)
         bs_part = f" · {total_bs} shapes" if total_bs > 0 else ""
+        preset_part = " · preset" if preset_loaded else ""
         self._set_status_info(
-            f"{scene.file_name} · {len(scene.objects)} objects · {len(scene.materials)} mats · {total_tris:,} tris{bs_part}"
+            f"{scene.file_name} · {len(scene.objects)} objects · {len(scene.materials)} mats · {total_tris:,} tris{bs_part}{preset_part}"
         )
 
     # --- Objects (Outliner) ---
@@ -429,7 +483,7 @@ class Krita3DViewerDocker(DockWidget):
             chk.setFocusPolicy(NO_FOCUS)
             chk.setChecked(True)
             chk.toggled.connect(
-                lambda checked, oid=obj.id: self._viewport.set_object_visible(oid, checked)
+                lambda checked, oid=obj.id: self._on_object_visibility_toggled(oid, checked)
             )
 
             solo_btn = QPushButton("Solo")
@@ -465,6 +519,10 @@ class Krita3DViewerDocker(DockWidget):
             matches = (not q) or (q in row.name)
             row.container.setVisible((not row.removed) and matches)
 
+    def _on_object_visibility_toggled(self, obj_id: int, checked: bool) -> None:
+        self._viewport.set_object_visible(obj_id, checked)
+        self._schedule_preset_save()
+
     def _on_solo_object(self, obj_id: int) -> None:
         self._viewport.set_solo_object(obj_id)
         for oid, row in self._obj_rows.items():
@@ -472,6 +530,7 @@ class Krita3DViewerDocker(DockWidget):
                 row.visible_chk.blockSignals(True)
                 row.visible_chk.setChecked(oid == obj_id)
                 row.visible_chk.blockSignals(False)
+        self._schedule_preset_save()
 
     def _on_remove_object(self, obj_id: int) -> None:
         self._viewport.set_object_removed(obj_id, True)
@@ -479,6 +538,7 @@ class Krita3DViewerDocker(DockWidget):
         if row is not None:
             row.removed = True
             row.container.setVisible(False)
+        self._schedule_preset_save()
 
     def _on_show_all_objects(self) -> None:
         self._viewport.show_all_objects()
@@ -487,6 +547,7 @@ class Krita3DViewerDocker(DockWidget):
                 row.visible_chk.blockSignals(True)
                 row.visible_chk.setChecked(True)
                 row.visible_chk.blockSignals(False)
+        self._schedule_preset_save()
 
     def _on_restore_all_objects(self) -> None:
         self._viewport.restore_all_objects()
@@ -496,6 +557,7 @@ class Krita3DViewerDocker(DockWidget):
             row.visible_chk.setChecked(True)
             row.visible_chk.blockSignals(False)
         self._apply_object_filter(self._obj_filter.text())
+        self._schedule_preset_save()
 
     # --- Materials & Manual Texture Assignment ---
 
@@ -522,8 +584,14 @@ class Krita3DViewerDocker(DockWidget):
             name_lbl = QLabel(f"<b>{mat.name}</b>")
             cnt = obj_count_by_mat.get(mat.id, 0)
             cnt_lbl = QLabel(f"{cnt} obj" if cnt == 1 else f"{cnt} objs")
+            uv_btn = QPushButton("UV Layer")
+            uv_btn.setFocusPolicy(NO_FOCUS)
+            uv_btn.setMaximumWidth(68)
+            uv_btn.setToolTip("Create a transparent UV wireframe paint layer in Krita")
+            uv_btn.clicked.connect(lambda _=False, mid=mat.id: self._on_add_uv_layer(mid))
             hdr.addWidget(name_lbl, 1)
             hdr.addWidget(cnt_lbl)
+            hdr.addWidget(uv_btn)
             card_layout.addLayout(hdr)
 
             src_row = QHBoxLayout()
@@ -541,6 +609,36 @@ class Krita3DViewerDocker(DockWidget):
             src_row.addWidget(png_btn)
             card_layout.addLayout(src_row)
 
+            em_row = QHBoxLayout()
+            em_row.setSpacing(4)
+            em_lbl = QLabel("Em")
+            em_lbl.setMinimumWidth(20)
+            em_combo = QComboBox()
+            em_combo.setFocusPolicy(NO_FOCUS)
+            em_combo.setToolTip("Emission mask/color texture for Night mode")
+            em_combo.currentIndexChanged.connect(
+                lambda _idx, mid=mat.id: self._on_em_combo_changed(mid)
+            )
+            em_png_btn = QPushButton("PNG...")
+            em_png_btn.setFocusPolicy(NO_FOCUS)
+            em_png_btn.setMaximumWidth(56)
+            em_png_btn.clicked.connect(lambda _=False, mid=mat.id: self._on_pick_emission_file(mid))
+            em_strength_combo = QComboBox()
+            em_strength_combo.setFocusPolicy(NO_FOCUS)
+            em_strength_combo.setMaximumWidth(54)
+            em_strength_combo.setToolTip("Emission glow intensity")
+            for label, sval in (("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("3x", 3.0)):
+                em_strength_combo.addItem(label, sval)
+            em_strength_combo.setCurrentIndex(1)
+            em_strength_combo.currentIndexChanged.connect(
+                lambda _idx, mid=mat.id: self._on_em_strength_changed(mid)
+            )
+            em_row.addWidget(em_lbl)
+            em_row.addWidget(em_combo, 1)
+            em_row.addWidget(em_png_btn)
+            em_row.addWidget(em_strength_combo)
+            card_layout.addLayout(em_row)
+
             flags_row = QHBoxLayout()
             ds_chk = QCheckBox("2-Sided")
             ds_chk.setFocusPolicy(NO_FOCUS)
@@ -557,12 +655,39 @@ class Krita3DViewerDocker(DockWidget):
             self._mat_cards[mat.id] = _MaterialCardRefs(
                 mat_id=mat.id,
                 combo=combo,
+                em_combo=em_combo,
+                em_strength_combo=em_strength_combo,
                 double_sided_chk=ds_chk,
                 alpha_clip_chk=ac_chk,
             )
 
         self._mat_list_layout.addStretch(1)
         self._refresh_material_combos()
+
+    def _populate_tex_combo(
+        self,
+        combo: QComboBox,
+        open_docs: List[tuple],
+        kind: str,
+        source: str,
+    ) -> None:
+        combo.clear()
+        combo.addItem("None", ("none", ""))
+        for doc_id, doc_name, w, h in open_docs:
+            combo.addItem(f"[Krita] {doc_name} ({w}x{h})", ("krita", doc_id))
+        if kind == "file" and source:
+            combo.addItem(
+                f"[File] {os.path.basename(source)}",
+                ("file", source),
+            )
+
+        target_data = (kind, source)
+        selected_idx = 0
+        for idx in range(combo.count()):
+            if combo.itemData(idx) == target_data:
+                selected_idx = idx
+                break
+        combo.setCurrentIndex(selected_idx)
 
     def _refresh_material_combos(self) -> None:
         if not self._mat_cards:
@@ -572,24 +697,10 @@ class Krita3DViewerDocker(DockWidget):
         try:
             for mat_id, card in self._mat_cards.items():
                 binding = self._mat_bindings.get(mat_id, _MaterialBinding(kind="none"))
-                combo = card.combo
-                combo.clear()
-                combo.addItem("None", ("none", ""))
-                for doc_id, doc_name, w, h in open_docs:
-                    combo.addItem(f"[Krita] {doc_name} ({w}x{h})", ("krita", doc_id))
-                if binding.kind == "file" and binding.source:
-                    combo.addItem(
-                        f"[File] {os.path.basename(binding.source)}",
-                        ("file", binding.source),
-                    )
-
-                target_data = (binding.kind, binding.source)
-                selected_idx = 0
-                for idx in range(combo.count()):
-                    if combo.itemData(idx) == target_data:
-                        selected_idx = idx
-                        break
-                combo.setCurrentIndex(selected_idx)
+                self._populate_tex_combo(card.combo, open_docs, binding.kind, binding.source)
+                self._populate_tex_combo(
+                    card.em_combo, open_docs, binding.em_kind, binding.em_source
+                )
         finally:
             self._populating_combos = False
 
@@ -622,6 +733,38 @@ class Krita3DViewerDocker(DockWidget):
             if not img.isNull():
                 self._mat_images[mat_id] = img
                 self._viewport.set_material_image(mat_id, img)
+        self._schedule_preset_save()
+
+    def _on_em_combo_changed(self, mat_id: int) -> None:
+        if self._populating_combos:
+            return
+        card = self._mat_cards.get(mat_id)
+        if card is None:
+            return
+        data = card.em_combo.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, source = str(data[0]), str(data[1])
+        binding = self._mat_bindings.setdefault(mat_id, _MaterialBinding(kind="none"))
+        binding.em_kind = kind
+        binding.em_source = source
+        self._update_watched_docs()
+
+        if kind == "none":
+            self._mat_em_images.pop(mat_id, None)
+            self._viewport.bind_material_emission_doc(mat_id, None)
+            self._viewport.set_material_emission_image(mat_id, None)
+        elif kind == "krita":
+            self._mat_em_images.pop(mat_id, None)
+            self._viewport.bind_material_emission_doc(mat_id, source)
+            self._sync.sync_doc_now(source, force=not self._viewport.has_doc_texture(source))
+        elif kind == "file":
+            self._viewport.bind_material_emission_doc(mat_id, None)
+            img = QImage(source)
+            if not img.isNull():
+                self._mat_em_images[mat_id] = img
+                self._viewport.set_material_emission_image(mat_id, img)
+        self._schedule_preset_save()
 
     def _on_pick_texture_file(self, mat_id: int) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -646,6 +789,43 @@ class Krita3DViewerDocker(DockWidget):
         self._viewport.bind_material_to_doc(mat_id, None)
         self._viewport.set_material_image(mat_id, img)
         self._set_status_info(f"File texture: {os.path.basename(path)} ({img.width()}x{img.height()})")
+        self._schedule_preset_save()
+
+    def _on_pick_emission_file(self, mat_id: int) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Emission Texture Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tga)",
+        )
+        if not path:
+            return
+        img = QImage(path)
+        if img.isNull():
+            self._set_status_error(f"Failed to read image: {os.path.basename(path)}")
+            return
+
+        binding = self._mat_bindings.setdefault(mat_id, _MaterialBinding(kind="none"))
+        binding.em_kind = "file"
+        binding.em_source = path
+        self._mat_em_images[mat_id] = img
+        self._update_watched_docs()
+        self._refresh_material_combos()
+        self._viewport.bind_material_emission_doc(mat_id, None)
+        self._viewport.set_material_emission_image(mat_id, img)
+        self._set_status_info(f"Emission texture: {os.path.basename(path)} ({img.width()}x{img.height()})")
+        self._schedule_preset_save()
+
+    def _on_em_strength_changed(self, mat_id: int) -> None:
+        card = self._mat_cards.get(mat_id)
+        if card is None:
+            return
+        val = card.em_strength_combo.currentData()
+        strength = float(val) if isinstance(val, (int, float)) else 1.0
+        binding = self._mat_bindings.setdefault(mat_id, _MaterialBinding(kind="none"))
+        binding.em_strength = strength
+        self._viewport.set_material_emission_strength(mat_id, strength)
+        self._schedule_preset_save()
 
     def _on_material_flags_changed(self, mat_id: int) -> None:
         card = self._mat_cards.get(mat_id)
@@ -656,12 +836,72 @@ class Krita3DViewerDocker(DockWidget):
         binding = self._mat_bindings.setdefault(mat_id, _MaterialBinding(kind="none"))
         binding.double_sided = ds
         binding.alpha_clip = ac
-        self._viewport.set_material_flags(mat_id, ds, ac)
+        self._viewport.set_material_flags(mat_id, ds, ac, binding.em_strength)
+        self._schedule_preset_save()
+
+    def _on_add_uv_layer(self, mat_id: int) -> None:
+        if self._scene is None:
+            return
+        binding = self._mat_bindings.get(mat_id, _MaterialBinding(kind="none"))
+        doc = None
+        if binding.kind == "krita" and binding.source:
+            doc = self._sync.find_document_by_id(binding.source)
+        if doc is None:
+            doc = Krita.instance().activeDocument()
+        if doc is None:
+            self._set_status_error("Open or bind a Krita document first to add a UV layer.")
+            return
+
+        doc_w = int(doc.width())
+        doc_h = int(doc.height())
+        if doc_w <= 0 or doc_h <= 0:
+            return
+        if str(doc.colorModel()).upper() != "RGBA" or str(doc.colorDepth()).upper() != "U8":
+            self._set_status_error("UV Layer requires an 8-bit RGBA Krita document.")
+            return
+
+        removed_ids = {row.obj_id for row in self._obj_rows.values() if row.removed}
+        edges = extract_material_uv_edges(self._scene, mat_id, removed_obj_ids=removed_ids)
+        if not edges:
+            self._set_status_error("No UV wireframe edges found for this material.")
+            return
+
+        mat_name = next((m.name for m in self._scene.materials if m.id == mat_id), f"Mat {mat_id}")
+        img = QImage(doc_w, doc_h, IMAGE_FORMAT_ARGB32)
+        img.fill(QColor(0, 0, 0, 0))
+
+        painter = QPainter(img)
+        painter.setRenderHint(PAINTER_ANTIALIASING, True)
+        pen = QPen(QColor(0, 220, 255, 220))
+        pen.setWidthF(max(1.0, doc_w / 2048.0))
+        painter.setPen(pen)
+
+        lines = [
+            QLineF(u0 * doc_w, (1.0 - v0) * doc_h, u1 * doc_w, (1.0 - v1) * doc_h)
+            for u0, v0, u1, v1 in edges
+        ]
+        painter.drawLines(lines)
+        painter.end()
+
+        tight = qimage_argb32_tight_bytes(img)
+        if len(tight) != doc_w * doc_h * 4:
+            self._set_status_error("Failed to build UV layer pixel buffer.")
+            return
+
+        layer = doc.createNode(f"UV - {mat_name}", "paintlayer")
+        doc.rootNode().addChildNode(layer, None)
+        layer.setPixelData(tight, 0, 0, doc_w, doc_h)
+        layer.setOpacity(180)
+        doc.refreshProjection()
+        self._set_status_info(f"Added 'UV - {mat_name}' ({len(edges):,} edges)")
 
     def _update_watched_docs(self) -> None:
-        watched: Set[str] = {
-            b.source for b in self._mat_bindings.values() if b.kind == "krita" and b.source
-        }
+        watched: Set[str] = set()
+        for b in self._mat_bindings.values():
+            if b.kind == "krita" and b.source:
+                watched.add(b.source)
+            if b.em_kind == "krita" and b.em_source:
+                watched.add(b.em_source)
         self._sync.set_watched_doc_ids(watched)
         self._viewport.prune_unused_doc_textures(watched)
 
@@ -703,10 +943,277 @@ class Krita3DViewerDocker(DockWidget):
                 self._mat_images[mat_id] = image
                 self._viewport.set_material_image(mat_id, image)
                 updated_any = True
+            if binding.em_kind == "krita" and binding.em_source == doc_id:
+                self._mat_em_images[mat_id] = image
+                self._viewport.set_material_emission_image(mat_id, image)
+                updated_any = True
         if updated_any:
             self._set_status_info(
                 f"Sync: {image.width()}x{image.height()} · {elapsed_ms} ms"
             )
+
+    # --- Per-Model Presets ---
+
+    def _schedule_preset_save(self) -> None:
+        if self._restoring_preset or self._scene is None or not self._current_model_path:
+            return
+        self._preset_save_timer.start(500)
+
+    def _save_current_preset(self) -> None:
+        if self._restoring_preset or self._scene is None or not self._current_model_path:
+            return
+
+        mat_name_by_id = {m.id: m.name for m in self._scene.materials}
+        obj_name_by_id = {o.id: o.name for o in self._scene.objects}
+
+        materials_data: Dict[str, Dict[str, Any]] = {}
+        for mid, b in self._mat_bindings.items():
+            mname = mat_name_by_id.get(mid)
+            if not mname:
+                continue
+            materials_data[mname] = {
+                "kind": b.kind,
+                "source": b.source,
+                "em_kind": b.em_kind,
+                "em_source": b.em_source,
+                "em_strength": b.em_strength,
+                "double_sided": b.double_sided,
+                "alpha_clip": b.alpha_clip,
+            }
+
+        hidden_objects: List[str] = []
+        removed_objects: List[str] = []
+        for oid, row in self._obj_rows.items():
+            oname = obj_name_by_id.get(oid)
+            if not oname:
+                continue
+            if row.removed:
+                removed_objects.append(oname)
+            elif not row.visible_chk.isChecked():
+                hidden_objects.append(oname)
+
+        blendshapes_data: Dict[str, Dict[str, float]] = {}
+        for obj in self._scene.objects:
+            weights = self._bs_weights_by_obj.get(obj.id, {})
+            if not weights:
+                continue
+            bs_name_by_idx = {bs.index: bs.name for bs in obj.blendshapes}
+            named_weights = {
+                bs_name_by_idx[idx]: w
+                for idx, w in weights.items()
+                if idx in bs_name_by_idx and abs(w) > 1e-6
+            }
+            if named_weights:
+                blendshapes_data[obj.name] = named_weights
+
+        ly, lp = self._viewport.get_light_angles()
+        shade_val = self._shade_combo.currentData()
+        bg_val = self._bg_combo.currentData()
+        data: Dict[str, Any] = {
+            "version": 1,
+            "materials": materials_data,
+            "hidden_objects": hidden_objects,
+            "removed_objects": removed_objects,
+            "blendshapes": blendshapes_data,
+            "lookdev": {
+                "shade_mode": int(shade_val) if isinstance(shade_val, int) else 0,
+                "night_mode": bool(self._night_btn.isChecked()),
+                "bg_mode": str(bg_val) if isinstance(bg_val, str) else "dark",
+                "wire": bool(self._wire_btn.isChecked()),
+                "grid": bool(self._grid_btn.isChecked()),
+                "light_yaw": ly,
+                "light_pitch": lp,
+            },
+        }
+        try:
+            save_model_preset(self._current_model_path, data)
+        except Exception:
+            pass
+
+    def _resolve_saved_doc_id(self, saved_source: str, open_docs: List[tuple]) -> Optional[str]:
+        if not saved_source:
+            return None
+        for doc_id, _label, _w, _h in open_docs:
+            if doc_id == saved_source:
+                return doc_id
+        saved_base = os.path.basename(saved_source).lower()
+        if saved_base:
+            for doc_id, label, _w, _h in open_docs:
+                if os.path.basename(doc_id).lower() == saved_base or label.lower() == saved_base:
+                    return doc_id
+        return None
+
+    def _apply_saved_preset(self, scene: SceneData) -> bool:
+        if not self._current_model_path:
+            return False
+        data = load_model_preset(self._current_model_path)
+        if not data:
+            return False
+
+        self._restoring_preset = True
+        try:
+            open_docs = self._sync.list_open_documents()
+
+            hidden_set = set(str(x) for x in data.get("hidden_objects", []) if isinstance(x, str))
+            removed_set = set(str(x) for x in data.get("removed_objects", []) if isinstance(x, str))
+            for obj in scene.objects:
+                row = self._obj_rows.get(obj.id)
+                if row is None:
+                    continue
+                if obj.name in removed_set:
+                    self._viewport.set_object_removed(obj.id, True)
+                    row.removed = True
+                    row.container.setVisible(False)
+                elif obj.name in hidden_set:
+                    self._viewport.set_object_visible(obj.id, False)
+                    row.visible_chk.blockSignals(True)
+                    row.visible_chk.setChecked(False)
+                    row.visible_chk.blockSignals(False)
+
+            mats_data = data.get("materials", {})
+            if isinstance(mats_data, dict):
+                self._populating_combos = True
+                try:
+                    for mat in scene.materials:
+                        entry = mats_data.get(mat.name)
+                        if not isinstance(entry, dict):
+                            continue
+                        binding = self._mat_bindings.setdefault(mat.id, _MaterialBinding(kind="none"))
+                        card = self._mat_cards.get(mat.id)
+
+                        ds = bool(entry.get("double_sided", False))
+                        ac = bool(entry.get("alpha_clip", False))
+                        em_str = float(entry.get("em_strength", 1.0))
+                        binding.double_sided = ds
+                        binding.alpha_clip = ac
+                        binding.em_strength = em_str
+                        self._viewport.set_material_flags(mat.id, ds, ac, em_str)
+
+                        if card is not None:
+                            card.double_sided_chk.blockSignals(True)
+                            card.alpha_clip_chk.blockSignals(True)
+                            card.double_sided_chk.setChecked(ds)
+                            card.alpha_clip_chk.setChecked(ac)
+                            card.double_sided_chk.blockSignals(False)
+                            card.alpha_clip_chk.blockSignals(False)
+                            for i in range(card.em_strength_combo.count()):
+                                sv = card.em_strength_combo.itemData(i)
+                                if isinstance(sv, (int, float)) and abs(float(sv) - em_str) < 0.05:
+                                    card.em_strength_combo.blockSignals(True)
+                                    card.em_strength_combo.setCurrentIndex(i)
+                                    card.em_strength_combo.blockSignals(False)
+                                    break
+
+                        kind = str(entry.get("kind", "none"))
+                        src = str(entry.get("source", ""))
+                        if kind == "krita":
+                            resolved = self._resolve_saved_doc_id(src, open_docs)
+                            if resolved is not None:
+                                binding.kind = "krita"
+                                binding.source = resolved
+                                self._viewport.bind_material_to_doc(mat.id, resolved)
+                        elif kind == "file" and src and os.path.isfile(src):
+                            img = QImage(src)
+                            if not img.isNull():
+                                binding.kind = "file"
+                                binding.source = src
+                                self._mat_images[mat.id] = img
+                                self._viewport.set_material_image(mat.id, img)
+
+                        em_kind = str(entry.get("em_kind", "none"))
+                        em_src = str(entry.get("em_source", ""))
+                        if em_kind == "krita":
+                            resolved_em = self._resolve_saved_doc_id(em_src, open_docs)
+                            if resolved_em is not None:
+                                binding.em_kind = "krita"
+                                binding.em_source = resolved_em
+                                self._viewport.bind_material_emission_doc(mat.id, resolved_em)
+                        elif em_kind == "file" and em_src and os.path.isfile(em_src):
+                            em_img = QImage(em_src)
+                            if not em_img.isNull():
+                                binding.em_kind = "file"
+                                binding.em_source = em_src
+                                self._mat_em_images[mat.id] = em_img
+                                self._viewport.set_material_emission_image(mat.id, em_img)
+                finally:
+                    self._populating_combos = False
+                self._refresh_material_combos()
+
+            bs_data = data.get("blendshapes", {})
+            if isinstance(bs_data, dict):
+                for obj in scene.objects:
+                    named = bs_data.get(obj.name)
+                    if not isinstance(named, dict):
+                        continue
+                    idx_by_name = {bs.name: bs.index for bs in obj.blendshapes}
+                    weights = self._bs_weights_by_obj.setdefault(obj.id, {})
+                    for bs_name, w_val in named.items():
+                        bs_idx = idx_by_name.get(str(bs_name))
+                        if bs_idx is None:
+                            continue
+                        w = max(0.0, min(1.0, float(w_val)))
+                        if w > 1e-6:
+                            weights[bs_idx] = w
+                        else:
+                            weights.pop(bs_idx, None)
+                        self._viewport.set_blendshape_weight(obj.id, bs_idx, w)
+                self._rebuild_blendshape_sliders()
+
+            look = data.get("lookdev", {})
+            if isinstance(look, dict):
+                sm = int(look.get("shade_mode", 0))
+                for i in range(self._shade_combo.count()):
+                    if self._shade_combo.itemData(i) == sm:
+                        self._shade_combo.blockSignals(True)
+                        self._shade_combo.setCurrentIndex(i)
+                        self._shade_combo.blockSignals(False)
+                        self._viewport.set_shading_mode(sm)
+                        break
+
+                nm = bool(look.get("night_mode", False))
+                self._night_btn.blockSignals(True)
+                self._night_btn.setChecked(nm)
+                self._night_btn.blockSignals(False)
+                self._viewport.set_night_mode(nm)
+
+                bg = str(look.get("bg_mode", "dark"))
+                for i in range(self._bg_combo.count()):
+                    if self._bg_combo.itemData(i) == bg:
+                        self._bg_combo.blockSignals(True)
+                        self._bg_combo.setCurrentIndex(i)
+                        self._bg_combo.blockSignals(False)
+                        self._viewport.set_bg_mode(bg)
+                        break
+
+                wire = bool(look.get("wire", False))
+                self._wire_btn.blockSignals(True)
+                self._wire_btn.setChecked(wire)
+                self._wire_btn.blockSignals(False)
+                self._viewport.set_show_wireframe(wire)
+
+                grid = bool(look.get("grid", True))
+                self._grid_btn.blockSignals(True)
+                self._grid_btn.setChecked(grid)
+                self._grid_btn.blockSignals(False)
+                self._viewport.set_show_grid(grid)
+
+                ly = float(look.get("light_yaw", 35.0))
+                lp = float(look.get("light_pitch", 42.0))
+                self._viewport.set_light_angles(ly, lp)
+
+            self._update_watched_docs()
+            self._sync.sync_all_watched_now(force=True)
+            return True
+        finally:
+            self._restoring_preset = False
+
+    def _on_reset_preset(self) -> None:
+        if not self._current_model_path:
+            self._set_status_info("No model loaded.")
+            return
+        self._preset_save_timer.stop()
+        removed = delete_model_preset(self._current_model_path)
+        self._set_status_info("Saved preset cleared." if removed else "No saved preset for this model.")
 
     # --- Blendshapes ---
 
@@ -798,6 +1305,7 @@ class Krita3DViewerDocker(DockWidget):
         self._viewport.set_blendshape_weight(obj_id, bs_index, w)
         if self._bs_active_only_chk.isChecked():
             self._apply_blendshape_filter()
+        self._schedule_preset_save()
 
     def _on_reset_all_blendshapes(self) -> None:
         obj = self._get_selected_bs_object()
@@ -811,6 +1319,7 @@ class Krita3DViewerDocker(DockWidget):
             row.pct_label.setText("0%")
         self._viewport.reset_object_blendshapes(obj.id)
         self._apply_blendshape_filter()
+        self._schedule_preset_save()
 
     def _apply_blendshape_filter(self, *_args) -> None:
         q = self._bs_filter.text().strip().lower()
@@ -826,15 +1335,29 @@ class Krita3DViewerDocker(DockWidget):
         mode = self._shade_combo.itemData(idx)
         if isinstance(mode, int):
             self._viewport.set_shading_mode(mode)
+            self._schedule_preset_save()
+
+    def _on_night_toggled(self, checked: bool) -> None:
+        self._viewport.set_night_mode(checked)
+        self._schedule_preset_save()
+
+    def _on_bg_changed(self, idx: int) -> None:
+        mode = self._bg_combo.itemData(idx)
+        if isinstance(mode, str):
+            self._viewport.set_bg_mode(mode)
+            self._schedule_preset_save()
 
     def _on_wire_toggled(self, checked: bool) -> None:
         self._viewport.set_show_wireframe(checked)
+        self._schedule_preset_save()
 
     def _on_grid_toggled(self, checked: bool) -> None:
         self._viewport.set_show_grid(checked)
+        self._schedule_preset_save()
 
     def _on_reset_camera(self) -> None:
         self._viewport.reset_camera()
+        self._schedule_preset_save()
 
     def _on_toggle_panel(self, checked: bool) -> None:
         self._tabs.setVisible(checked)
@@ -869,10 +1392,17 @@ class Krita3DViewerDocker(DockWidget):
         if self._scene is not None:
             new_vp.set_scene(self._scene)
             for mat_id, binding in self._mat_bindings.items():
+                new_vp.set_material_flags(
+                    mat_id, binding.double_sided, binding.alpha_clip, binding.em_strength
+                )
                 if binding.kind == "krita" and binding.source:
                     new_vp.bind_material_to_doc(mat_id, binding.source)
+                if binding.em_kind == "krita" and binding.em_source:
+                    new_vp.bind_material_emission_doc(mat_id, binding.em_source)
             for mat_id, img in self._mat_images.items():
                 new_vp.set_material_image(mat_id, img)
+            for mat_id, em_img in self._mat_em_images.items():
+                new_vp.set_material_emission_image(mat_id, em_img)
         new_vp.restore_snapshot(snap)
 
         self._splitter.replaceWidget(0, new_vp)
@@ -892,6 +1422,9 @@ class Krita3DViewerDocker(DockWidget):
         self._status_label.setText(text)
 
     def closeEvent(self, event) -> None:
+        if self._preset_save_timer.isActive():
+            self._preset_save_timer.stop()
+            self._save_current_preset()
         self._load_seq += 1
         for worker in list(self._active_workers):
             worker.wait(2000)

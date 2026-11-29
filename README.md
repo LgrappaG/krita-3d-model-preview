@@ -8,9 +8,9 @@ Native **in-Krita 3D viewport dock** (`PyQt5 QOpenGLWidget` + Rust `ufbx`/`gltf`
 - **Responsive Viewport & Async Loading:** Loads large `.fbx`/`.glb`/`.obj` models on a background thread (`QThread`), uploads only changed vertex ranges during blendshape scrubbing, and dynamically scales orbit drag resolution (`0.75×` while dragging in `Native`/`1080p`, snapping back crisp on release).
 - **Multi-format mesh support:** `.fbx`, `.glb`, `.gltf`, and `.obj` parsed via a fast Rust helper (`ufbx`, `gltf`, `tobj`) with vertex welding and precomputed wireframe edge buffers.
 - **Object Outliner (`Objects` tab):** Search/filter objects in multi-mesh models, toggle visibility, **Solo**, **Remove (`×`)**, **Show All**, or **Restore**.
-- **Manual Texture Assignment (`Materials` tab):** Zero auto-matching — every material slot defaults to `None`. Bind any open Krita document or pick a local image (`PNG`/`JPG`/`TGA`/`WEBP`/`BMP`), plus per-material `2-Sided` and `Alpha Clip`.
+- **Manual Texture Assignment & Emission (`Materials` tab):** Zero auto-matching — every material slot defaults to `None`. Open Krita documents display real file names (never all `[Krita] Untitled`), and you can bind both **Base** and **Emission** textures (with `0.5x–3x` intensity), toggle `2-Sided` / `Alpha Clip`, export a 1-click **`UV Layer`** directly into Krita, and auto-save/restore per-model workspace presets (`Reset Preset` to clear).
 - **Blendshapes (`Blendshapes` tab):** Live `0–100%` sliders for FBX & glTF/GLB morph targets (blink, star eyes, facial expressions) with search, **Active Only** filter, and **Reset All**.
-- **Shading & Viewport Controls:** `Unlit`, `Lit`, `Clay`, `Wire` (UV wireframe overlay), `Grid`, `MSAA` (`4x`), **Viewport Cap** (`Native` / `1080p` / `720p` / `50%`), **Texture Cap** (`Native` / `2K` / `1K`), and **Sync Mode** (`Auto (Brush Rect)` / `Relaxed (600ms)` / `Manual Only`).
+- **Shading & Viewport Controls:** `Unlit`, `Toon (VRC)` (cel ramp + rim light), `Lit`, `Clay`, `Night` mode (dims ambient light to inspect emission glow), `BG` switcher (`Dark` / `Gray` / `Light`), `Alt + Drag` light rotation, `Wire` (UV wireframe overlay), `Grid`, `MSAA` (`4x`), **Viewport Cap** (`Native` / `1080p` / `720p` / `50%`), **Texture Cap** (`Native` / `2K` / `1K`), and **Sync Mode** (`Auto (Brush Rect)` / `Relaxed (600ms)` / `Manual Only`).
 
 ---
 
@@ -50,6 +50,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version 
 
 ## Viewport Controls
 - **Orbit:** Left-click + drag
+- **Rotate Light:** `Alt` + Left-click + drag
 - **Pan:** Middle-click + drag, Right-click + drag, or `Shift` + Left-click + drag
 - **Zoom:** Mouse wheel
 - **Reset Camera:** Double-click viewport or click **Reset**

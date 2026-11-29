@@ -497,6 +497,87 @@ def compute_adaptive_debounce_ms(base_ms: int, ema_ms: float) -> int:
     return min(max(base, 350), base + extra)
 
 
+def format_open_document_labels(
+    raw_docs: List[Tuple[str, str, str, int, int]],
+) -> List[Tuple[str, str, int, int]]:
+    """Format readable unique display names for open Krita documents.
+
+    raw_docs items: (doc_id, file_path, doc_name, width, height)
+    Returns [(doc_id, display_label, width, height), ...].
+    """
+    prelim: List[Tuple[str, str, str, int, int]] = []
+    basename_counts: Dict[str, int] = {}
+
+    for doc_id, file_path, doc_name, width, height in raw_docs:
+        fp = (file_path or "").strip()
+        dn = (doc_name or "").strip()
+        if fp:
+            base = os.path.basename(fp) or fp
+            basename_counts[base] = basename_counts.get(base, 0) + 1
+            prelim.append((doc_id, fp, base, width, height))
+        else:
+            label = dn if dn and dn.lower() != "untitled" else "Untitled"
+            prelim.append((doc_id, "", label, width, height))
+
+    disambiguated: List[Tuple[str, str, int, int]] = []
+    label_counts: Dict[str, int] = {}
+    for doc_id, fp, label, width, height in prelim:
+        resolved = label
+        if fp and basename_counts.get(label, 0) > 1:
+            parent = os.path.basename(os.path.dirname(fp))
+            if parent:
+                resolved = f"{parent}/{label}"
+        label_counts[resolved] = label_counts.get(resolved, 0) + 1
+        disambiguated.append((doc_id, resolved, width, height))
+
+    seen_counts: Dict[str, int] = {}
+    out: List[Tuple[str, str, int, int]] = []
+    for doc_id, label, width, height in disambiguated:
+        if label_counts.get(label, 0) > 1:
+            idx = seen_counts.get(label, 0) + 1
+            seen_counts[label] = idx
+            out.append((doc_id, f"{label} #{idx}", width, height))
+        else:
+            out.append((doc_id, label, width, height))
+    return out
+
+
+def extract_material_uv_edges(
+    scene: SceneData,
+    mat_id: int,
+    removed_obj_ids: Optional[Set[int]] = None,
+) -> List[Tuple[float, float, float, float]]:
+    """Extract (u0, v0, u1, v1) UV wireframe segments for a material across active objects."""
+    removed = removed_obj_ids or set()
+    edges: List[Tuple[float, float, float, float]] = []
+
+    for obj in scene.objects:
+        if obj.id in removed:
+            continue
+        for ch in obj.chunks:
+            if ch.material_id != mat_id or ch.vertex_count <= 0 or not ch.vertex_bytes:
+                continue
+            wire_bytes = (
+                ch.wire_index_bytes
+                if ch.wire_index_bytes
+                else build_wireframe_indices_u16(ch.index_bytes)
+            )
+            edge_count = len(wire_bytes) // 4
+            if edge_count <= 0:
+                continue
+
+            v_count = ch.vertex_count
+            vbytes = ch.vertex_bytes
+            for idx in range(edge_count):
+                i0, i1 = struct.unpack_from("<HH", wire_bytes, idx * 4)
+                if i0 >= v_count or i1 >= v_count:
+                    continue
+                u0, v0 = struct.unpack_from("<ff", vbytes, i0 * VERTEX_STRIDE_FLOATS * 4 + 24)
+                u1, v1 = struct.unpack_from("<ff", vbytes, i1 * VERTEX_STRIDE_FLOATS * 4 + 24)
+                edges.append((u0, v0, u1, v1))
+    return edges
+
+
 def build_wireframe_indices_u16(tri_index_bytes: bytes) -> bytes:
     """Convert u16 triangle indices into deduplicated u16 GL_LINES edge indices."""
     tri_count = len(tri_index_bytes) // 6

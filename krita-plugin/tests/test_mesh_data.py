@@ -11,6 +11,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from krita_3d_bridge.gl_backend import create_gl_backend, resolve_gl_pixel_data  # noqa: E402
 from krita_3d_bridge.mesh_data import (  # noqa: E402
     VERTEX_STRIDE_FLOATS,
+    MaterialSlotData,
+    MeshChunkData,
+    ObjectData,
+    SceneData,
     align_rect_to_divisor,
     append_stroke_point,
     apply_sparse_blendshapes,
@@ -22,10 +26,17 @@ from krita_3d_bridge.mesh_data import (  # noqa: E402
     compute_union_bounds_rect,
     compute_viewport_target_size,
     expand_mirrored_rects,
+    extract_material_uv_edges,
     fast_strip_crc,
     find_loader_executable,
+    format_open_document_labels,
     load_model_via_helper,
     merge_overlapping_rects,
+)
+from krita_3d_bridge.presets import (  # noqa: E402
+    delete_model_preset,
+    load_model_preset,
+    save_model_preset,
 )
 
 
@@ -233,6 +244,63 @@ class MeshDataAndGLTests(unittest.TestCase):
 
         self.assertEqual(resolve_gl_pixel_data(raw_ba, 8, 8), (None, None))
         self.assertEqual(resolve_gl_pixel_data(None, 4, 4), (None, None))
+
+    def test_format_open_document_labels_and_disambiguation(self) -> None:
+        raw_docs = [
+            ("d1", r"C:\art\avatar_body.kra", "", 4096, 4096),
+            ("d2", r"C:\art\v1\eye.png", "", 1024, 1024),
+            ("d3", r"C:\art\v2\eye.png", "", 2048, 2048),
+            ("d4", "", "", 2048, 2048),
+            ("d5", "", "Untitled", 1024, 1024),
+            ("d6", "", "Sketch Custom", 512, 512),
+        ]
+        formatted = format_open_document_labels(raw_docs)
+        self.assertEqual(
+            [label for _, label, _, _ in formatted],
+            [
+                "avatar_body.kra",
+                "v1/eye.png",
+                "v2/eye.png",
+                "Untitled #1",
+                "Untitled #2",
+                "Sketch Custom",
+            ],
+        )
+
+    def test_extract_material_uv_edges_and_presets_roundtrip(self) -> None:
+        verts = struct.pack(
+            "<" + "f" * (3 * VERTEX_STRIDE_FLOATS),
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.2,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.8,
+            0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.9, 0.4,
+        )
+        tri = struct.pack("<HHH", 0, 1, 2)
+        chunk_body = MeshChunkData(material_id=0, vertex_count=3, index_count=3, vertex_bytes=verts, index_bytes=tri)
+        chunk_other = MeshChunkData(material_id=1, vertex_count=3, index_count=3, vertex_bytes=verts, index_bytes=tri)
+        scene = SceneData(
+            file_name="test.fbx",
+            materials=[MaterialSlotData(id=0, name="Body"), MaterialSlotData(id=1, name="Hair")],
+            objects=[
+                ObjectData(id=0, name="BodyMesh", triangle_count=1, chunks=[chunk_body, chunk_other], material_ids=[0, 1]),
+                ObjectData(id=1, name="RemovedBody", triangle_count=1, chunks=[chunk_body], material_ids=[0]),
+            ],
+        )
+        edges = extract_material_uv_edges(scene, mat_id=0, removed_obj_ids={1})
+        self.assertEqual(len(edges), 3)
+        self.assertAlmostEqual(edges[0][0], 0.1, places=5)
+        self.assertAlmostEqual(edges[0][1], 0.2, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = os.path.join(tmp, "avatar.fbx")
+            payload = {"version": 1, "materials": {"Body": {"kind": "krita", "source": "x.kra"}}}
+            p = save_model_preset(model_path, payload, presets_dir=tmp)
+            self.assertTrue(os.path.isfile(p))
+            self.assertEqual(load_model_preset(model_path, presets_dir=tmp), payload)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt json")
+            self.assertIsNone(load_model_preset(model_path, presets_dir=tmp))
+            self.assertTrue(delete_model_preset(model_path, presets_dir=tmp))
+            self.assertFalse(delete_model_preset(model_path, presets_dir=tmp))
 
 
 if __name__ == "__main__":

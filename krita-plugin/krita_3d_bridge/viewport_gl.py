@@ -27,6 +27,7 @@ from .gl_backend import (
     GL_RGBA,
     GL_SRC_ALPHA,
     GL_TEXTURE0,
+    GL_TEXTURE1,
     GL_TEXTURE_2D,
     GL_TEXTURE_MAG_FILTER,
     GL_TEXTURE_MIN_FILTER,
@@ -49,6 +50,7 @@ from .mesh_data import (
     unpack_morph_delta_entries,
 )
 from .qt_compat import (
+    ALT_MODIFIER,
     EVENT_TABLET_MOVE,
     EVENT_TABLET_PRESS,
     EVENT_TABLET_RELEASE,
@@ -149,8 +151,14 @@ precision mediump float;
 uniform sampler2D u_tex;
 uniform float u_hasTex;
 uniform float u_swizzleBgra;
+uniform sampler2D u_emTex;
+uniform float u_hasEmTex;
+uniform float u_emSwizzleBgra;
+uniform float u_emStrength;
 uniform float u_alphaClip;
 uniform int u_shadeMode;
+uniform float u_envLight;
+uniform vec3 u_lightDir;
 uniform vec3 u_viewDir;
 
 varying vec3 v_normal;
@@ -168,26 +176,40 @@ void main() {
         n = -n;
     }
 
+    vec3 lDir = normalize(u_lightDir);
     vec3 finalRgb = base.rgb;
     if (u_shadeMode == 1) {
-        vec3 keyDir = normalize(vec3(0.55, 0.8, 0.6));
-        vec3 fillDir = normalize(vec3(-0.6, 0.3, -0.5));
-        float keyL = max(dot(n, keyDir), 0.0);
+        float ndotl = dot(n, lDir);
+        float ramp = smoothstep(-0.08, 0.14, ndotl);
+        vec3 shadowTint = base.rgb * vec3(0.68, 0.65, 0.78);
+        float ndotv = max(dot(n, normalize(u_viewDir)), 0.0);
+        float rim = smoothstep(0.58, 0.92, 1.0 - ndotv) * (0.35 + 0.65 * max(ndotl, 0.0)) * 0.24;
+        finalRgb = mix(shadowTint, base.rgb * 1.04, ramp) + vec3(rim);
+    } else if (u_shadeMode == 2) {
+        vec3 fillDir = normalize(vec3(-lDir.x, 0.35, -lDir.z));
+        float keyL = max(dot(n, lDir), 0.0);
         float fillL = max(dot(n, fillDir), 0.0);
         float hemi = 0.5 + 0.5 * n.y;
         vec3 light = vec3(0.28, 0.30, 0.34) * hemi
                    + vec3(0.88, 0.85, 0.80) * keyL
                    + vec3(0.22, 0.28, 0.38) * fillL;
         finalRgb = base.rgb * clamp(light + vec3(0.22), 0.0, 1.35);
-    } else if (u_shadeMode == 2) {
-        vec3 keyDir = normalize(vec3(-0.35, 0.55, 0.75));
-        float ndotl = max(dot(n, keyDir), 0.0);
+    } else if (u_shadeMode == 3) {
+        float ndotl = max(dot(n, lDir), 0.0);
         float ndotv = max(dot(n, normalize(u_viewDir)), 0.0);
         float rim = pow(1.0 - ndotv, 2.5) * 0.28;
-        float shade = 0.46 + ndotl * 0.54 + rim;
-        finalRgb = base.rgb * shade;
+        float shade = 0.44 + ndotl * 0.56 + rim;
+        finalRgb = vec3(0.76, 0.77, 0.80) * shade;
     }
 
+    vec3 emRgb = vec3(0.0);
+    if (u_hasEmTex > 0.5) {
+        vec4 rawEm = texture2D(u_emTex, v_uv);
+        vec4 em = (u_emSwizzleBgra > 0.5) ? rawEm.bgra : rawEm;
+        emRgb = em.rgb * em.a * u_emStrength;
+    }
+
+    finalRgb = finalRgb * u_envLight + emRgb;
     gl_FragColor = vec4(finalRgb, base.a);
 }
 """
@@ -262,6 +284,7 @@ class _ObjectGL:
 class _MaterialFlags:
     double_sided: bool = False
     alpha_clip: bool = False
+    emission_strength: float = 1.0
 
 
 @dataclass
@@ -279,12 +302,16 @@ class ViewportSnapshot:
     distance: float
     target: QVector3D
     shade_mode: int
+    night_mode: bool
+    bg_mode: str
+    light_yaw_deg: float
+    light_pitch_deg: float
     show_wire: bool
     show_grid: bool
     viewport_res_mode: str
     object_visibility: Dict[int, bool]
     object_removed: Dict[int, bool]
-    material_flags: Dict[int, Tuple[bool, bool]]
+    material_flags: Dict[int, Tuple[bool, bool, float]]
     blendshape_weights: Dict[int, Dict[int, float]]
 
 
@@ -292,6 +319,7 @@ class ViewportGLWidget(QOpenGLWidget):
     modelDropped = pyqtSignal(str)
     glError = pyqtSignal(str)
     visibilityChanged = pyqtSignal(bool)
+    lightChanged = pyqtSignal()
 
     def __init__(self, parent=None, msaa_samples: int = 0) -> None:
         super().__init__(parent)
@@ -324,11 +352,18 @@ class ViewportGLWidget(QOpenGLWidget):
         self._raw_textures: Dict[int, _RawTextureGL] = {}
         self._doc_textures: Dict[str, _RawTextureGL] = {}
         self._mat_to_doc: Dict[int, str] = {}
+        self._em_textures: Dict[int, QOpenGLTexture] = {}
+        self._mat_to_em_doc: Dict[int, str] = {}
         self._pending_images: Dict[int, Optional[QImage]] = {}
+        self._pending_em_images: Dict[int, Optional[QImage]] = {}
         self._material_flags: Dict[int, _MaterialFlags] = {}
 
         # View & performance state
-        self._shade_mode = 0  # 0=unlit, 1=lit, 2=clay
+        self._shade_mode = 0  # 0=unlit, 1=toon, 2=lit, 3=clay
+        self._night_mode = False
+        self._bg_mode = "dark"
+        self._light_yaw_deg = 35.0
+        self._light_pitch_deg = 42.0
         self._show_wire = False
         self._show_grid = True
         self._viewport_res_mode = "native"
@@ -344,6 +379,22 @@ class ViewportGLWidget(QOpenGLWidget):
     def set_shading_mode(self, mode: int) -> None:
         self._shade_mode = mode
         self.update()
+
+    def set_night_mode(self, enabled: bool) -> None:
+        self._night_mode = bool(enabled)
+        self.update()
+
+    def set_bg_mode(self, mode: str) -> None:
+        self._bg_mode = mode if mode in ("dark", "gray", "light") else "dark"
+        self.update()
+
+    def set_light_angles(self, yaw_deg: float, pitch_deg: float) -> None:
+        self._light_yaw_deg = float(yaw_deg)
+        self._light_pitch_deg = max(-80.0, min(85.0, float(pitch_deg)))
+        self.update()
+
+    def get_light_angles(self) -> Tuple[float, float]:
+        return (self._light_yaw_deg, self._light_pitch_deg)
 
     def set_show_wireframe(self, enabled: bool) -> None:
         self._show_wire = enabled
@@ -362,6 +413,8 @@ class ViewportGLWidget(QOpenGLWidget):
         self._pitch_deg = 16.0
         self._distance = 3.2
         self._target = QVector3D(0.0, 0.9, 0.0)
+        self._light_yaw_deg = 35.0
+        self._light_pitch_deg = 42.0
         self.update()
 
     def export_snapshot(self) -> ViewportSnapshot:
@@ -371,13 +424,17 @@ class ViewportGLWidget(QOpenGLWidget):
             distance=self._distance,
             target=QVector3D(self._target),
             shade_mode=self._shade_mode,
+            night_mode=self._night_mode,
+            bg_mode=self._bg_mode,
+            light_yaw_deg=self._light_yaw_deg,
+            light_pitch_deg=self._light_pitch_deg,
             show_wire=self._show_wire,
             show_grid=self._show_grid,
             viewport_res_mode=self._viewport_res_mode,
             object_visibility={o.id: o.visible for o in self._objects},
             object_removed={o.id: o.removed for o in self._objects},
             material_flags={
-                mid: (f.double_sided, f.alpha_clip)
+                mid: (f.double_sided, f.alpha_clip, f.emission_strength)
                 for mid, f in self._material_flags.items()
             },
             blendshape_weights={
@@ -391,6 +448,10 @@ class ViewportGLWidget(QOpenGLWidget):
         self._distance = snap.distance
         self._target = QVector3D(snap.target)
         self._shade_mode = snap.shade_mode
+        self._night_mode = snap.night_mode
+        self._bg_mode = snap.bg_mode
+        self._light_yaw_deg = snap.light_yaw_deg
+        self._light_pitch_deg = snap.light_pitch_deg
         self._show_wire = snap.show_wire
         self._show_grid = snap.show_grid
         self._viewport_res_mode = snap.viewport_res_mode
@@ -399,8 +460,10 @@ class ViewportGLWidget(QOpenGLWidget):
             self._pending_snapshot = snap
             return
 
-        for mid, (ds, ac) in snap.material_flags.items():
-            self._material_flags[mid] = _MaterialFlags(double_sided=ds, alpha_clip=ac)
+        for mid, (ds, ac, em_str) in snap.material_flags.items():
+            self._material_flags[mid] = _MaterialFlags(
+                double_sided=ds, alpha_clip=ac, emission_strength=em_str
+            )
 
         for obj in self._objects:
             if obj.id in snap.object_visibility:
@@ -417,6 +480,7 @@ class ViewportGLWidget(QOpenGLWidget):
     def set_scene(self, scene: SceneData) -> None:
         self._material_flags = {m.id: _MaterialFlags() for m in scene.materials}
         self._pending_images.clear()
+        self._pending_em_images.clear()
 
         if not self._gl_ready:
             self._pending_scene = scene
@@ -465,10 +529,57 @@ class ViewportGLWidget(QOpenGLWidget):
             obj.visible = True
         self.update()
 
-    def set_material_flags(self, mat_id: int, double_sided: bool, alpha_clip: bool) -> None:
+    def set_material_flags(
+        self,
+        mat_id: int,
+        double_sided: bool,
+        alpha_clip: bool,
+        emission_strength: Optional[float] = None,
+    ) -> None:
+        cur = self._material_flags.get(mat_id, _MaterialFlags())
         self._material_flags[mat_id] = _MaterialFlags(
-            double_sided=double_sided, alpha_clip=alpha_clip
+            double_sided=double_sided,
+            alpha_clip=alpha_clip,
+            emission_strength=(
+                max(0.0, float(emission_strength))
+                if emission_strength is not None
+                else cur.emission_strength
+            ),
         )
+        self.update()
+
+    def set_material_emission_strength(self, mat_id: int, strength: float) -> None:
+        cur = self._material_flags.get(mat_id, _MaterialFlags())
+        cur.emission_strength = max(0.0, float(strength))
+        self._material_flags[mat_id] = cur
+        self.update()
+
+    def bind_material_emission_doc(self, mat_id: int, doc_id: Optional[str]) -> None:
+        if doc_id:
+            self._mat_to_em_doc[mat_id] = doc_id
+            self._pending_em_images.pop(mat_id, None)
+            if self._gl_ready:
+                self.makeCurrent()
+                try:
+                    old_em = self._em_textures.pop(mat_id, None)
+                    if old_em is not None:
+                        old_em.destroy()
+                finally:
+                    self.doneCurrent()
+        else:
+            self._mat_to_em_doc.pop(mat_id, None)
+        self.update()
+
+    def set_material_emission_image(self, mat_id: int, image: Optional[QImage]) -> None:
+        self._mat_to_em_doc.pop(mat_id, None)
+        if not self._gl_ready:
+            self._pending_em_images[mat_id] = image.copy() if image is not None else None
+            return
+        self.makeCurrent()
+        try:
+            self._upload_emission_texture_gl(mat_id, image)
+        finally:
+            self.doneCurrent()
         self.update()
 
     def set_material_image(self, mat_id: int, image: Optional[QImage]) -> None:
@@ -834,6 +945,12 @@ class ViewportGLWidget(QOpenGLWidget):
             for mat_id, img in pending.items():
                 self._upload_material_texture_gl(mat_id, img)
 
+        if self._pending_em_images:
+            pending_em = dict(self._pending_em_images)
+            self._pending_em_images.clear()
+            for mat_id, img in pending_em.items():
+                self._upload_emission_texture_gl(mat_id, img)
+
     def resizeGL(self, w: int, h: int) -> None:
         if self._gl is None:
             return
@@ -881,7 +998,14 @@ class ViewportGLWidget(QOpenGLWidget):
         self._render_scene_pass(gl, full_w, full_h)
 
     def _render_scene_pass(self, gl: GLDrawBackend, vp_w: int, vp_h: int) -> None:
-        gl.glClearColor(0.11, 0.12, 0.15, 1.0)
+        if self._night_mode:
+            gl.glClearColor(0.03, 0.035, 0.05, 1.0)
+        elif self._bg_mode == "gray":
+            gl.glClearColor(0.36, 0.38, 0.42, 1.0)
+        elif self._bg_mode == "light":
+            gl.glClearColor(0.84, 0.86, 0.89, 1.0)
+        else:
+            gl.glClearColor(0.11, 0.12, 0.15, 1.0)
         gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         gl.glEnable(GL_DEPTH_TEST)
         gl.glDepthFunc(GL_LEQUAL)
@@ -903,6 +1027,14 @@ class ViewportGLWidget(QOpenGLWidget):
         normal_mat = QMatrix4x4()
         view_dir = (eye - self._target).normalized()
 
+        ly = math.radians(self._light_yaw_deg)
+        lp = math.radians(self._light_pitch_deg)
+        light_dir = QVector3D(
+            math.cos(lp) * math.sin(ly),
+            math.sin(lp),
+            math.cos(lp) * math.cos(ly),
+        ).normalized()
+
         if self._show_grid and self._grid_vbo is not None:
             self._draw_grid(gl, mvp)
 
@@ -918,8 +1050,11 @@ class ViewportGLWidget(QOpenGLWidget):
         prog.setUniformValue("u_mvp", mvp)
         prog.setUniformValue("u_normalMat", normal_mat)
         prog.setUniformValue("u_shadeMode", self._shade_mode)
+        prog.setUniformValue("u_envLight", 0.16 if self._night_mode else 1.0)
+        prog.setUniformValue("u_lightDir", light_dir)
         prog.setUniformValue("u_viewDir", view_dir)
         prog.setUniformValue("u_tex", 0)
+        prog.setUniformValue("u_emTex", 1)
         prog.enableAttributeArray(0)
         prog.enableAttributeArray(1)
         prog.enableAttributeArray(2)
@@ -938,6 +1073,8 @@ class ViewportGLWidget(QOpenGLWidget):
                     gl.glEnable(GL_CULL_FACE)
                     gl.glCullFace(GL_BACK)
 
+                if gl.glActiveTexture is not None:
+                    gl.glActiveTexture(GL_TEXTURE0)
                 doc_id = self._mat_to_doc.get(ch.material_id)
                 raw_tex = (
                     self._doc_textures.get(doc_id)
@@ -945,16 +1082,12 @@ class ViewportGLWidget(QOpenGLWidget):
                     else self._raw_textures.get(ch.material_id)
                 )
                 if raw_tex is not None:
-                    if gl.glActiveTexture is not None:
-                        gl.glActiveTexture(GL_TEXTURE0)
                     gl.glBindTexture(GL_TEXTURE_2D, raw_tex.tex_id)
                     prog.setUniformValue("u_hasTex", 1.0)
                     prog.setUniformValue("u_swizzleBgra", 1.0 if raw_tex.is_bgra else 0.0)
                 else:
                     tex = self._textures.get(ch.material_id)
                     if tex is not None:
-                        if gl.glActiveTexture is not None:
-                            gl.glActiveTexture(GL_TEXTURE0)
                         gl.glBindTexture(GL_TEXTURE_2D, tex.textureId())
                         prog.setUniformValue("u_hasTex", 1.0)
                         prog.setUniformValue("u_swizzleBgra", 0.0)
@@ -963,6 +1096,26 @@ class ViewportGLWidget(QOpenGLWidget):
                         prog.setUniformValue("u_hasTex", 0.0)
                         prog.setUniformValue("u_swizzleBgra", 0.0)
 
+                if gl.glActiveTexture is not None:
+                    gl.glActiveTexture(GL_TEXTURE1)
+                em_doc_id = self._mat_to_em_doc.get(ch.material_id)
+                em_raw = self._doc_textures.get(em_doc_id) if em_doc_id is not None else None
+                if em_raw is not None:
+                    gl.glBindTexture(GL_TEXTURE_2D, em_raw.tex_id)
+                    prog.setUniformValue("u_hasEmTex", 1.0)
+                    prog.setUniformValue("u_emSwizzleBgra", 1.0 if em_raw.is_bgra else 0.0)
+                else:
+                    em_tex = self._em_textures.get(ch.material_id)
+                    if em_tex is not None:
+                        gl.glBindTexture(GL_TEXTURE_2D, em_tex.textureId())
+                        prog.setUniformValue("u_hasEmTex", 1.0)
+                        prog.setUniformValue("u_emSwizzleBgra", 0.0)
+                    else:
+                        gl.glBindTexture(GL_TEXTURE_2D, 0)
+                        prog.setUniformValue("u_hasEmTex", 0.0)
+                        prog.setUniformValue("u_emSwizzleBgra", 0.0)
+
+                prog.setUniformValue("u_emStrength", flags.emission_strength)
                 prog.setUniformValue("u_alphaClip", 1.0 if flags.alpha_clip else 0.0)
 
             ch.vbo.bind()
@@ -978,6 +1131,11 @@ class ViewportGLWidget(QOpenGLWidget):
         prog.disableAttributeArray(1)
         prog.disableAttributeArray(2)
         prog.release()
+        if gl.glActiveTexture is not None:
+            gl.glActiveTexture(GL_TEXTURE1)
+        gl.glBindTexture(GL_TEXTURE_2D, 0)
+        if gl.glActiveTexture is not None:
+            gl.glActiveTexture(GL_TEXTURE0)
         gl.glBindTexture(GL_TEXTURE_2D, 0)
         gl.glDisable(GL_CULL_FACE)
 
@@ -1246,6 +1404,18 @@ class ViewportGLWidget(QOpenGLWidget):
         tex.setWrapMode(GL_TEX_REPEAT)
         self._textures[mat_id] = tex
 
+    def _upload_emission_texture_gl(self, mat_id: int, image: Optional[QImage]) -> None:
+        old = self._em_textures.pop(mat_id, None)
+        if old is not None:
+            old.destroy()
+        if image is None or image.isNull():
+            return
+        tex = QOpenGLTexture(image)
+        tex.setMinificationFilter(GL_TEX_LINEAR_MIPMAP)
+        tex.setMagnificationFilter(GL_TEX_LINEAR)
+        tex.setWrapMode(GL_TEX_REPEAT)
+        self._em_textures[mat_id] = tex
+
     def _delete_raw_texture_gl(self, mat_id: int) -> None:
         raw_tex = self._raw_textures.pop(mat_id, None)
         if raw_tex is not None and self._gl is not None:
@@ -1256,6 +1426,9 @@ class ViewportGLWidget(QOpenGLWidget):
         for tex in self._textures.values():
             tex.destroy()
         self._textures.clear()
+        for em_tex in self._em_textures.values():
+            em_tex.destroy()
+        self._em_textures.clear()
         if (self._raw_textures or self._doc_textures) and self._gl is not None:
             ids = [t.tex_id for t in self._raw_textures.values()] + [
                 t.tex_id for t in self._doc_textures.values()
@@ -1266,6 +1439,7 @@ class ViewportGLWidget(QOpenGLWidget):
         self._raw_textures.clear()
         self._doc_textures.clear()
         self._mat_to_doc.clear()
+        self._mat_to_em_doc.clear()
         for obj in self._objects:
             for ch in obj.chunks:
                 ch.vbo.destroy()
@@ -1279,7 +1453,9 @@ class ViewportGLWidget(QOpenGLWidget):
 
     def _start_pointer_drag(self, pos: QPoint, btn, mods) -> None:
         self._last_mouse_pos = pos
-        if btn == MIDDLE_BUTTON or (btn == LEFT_BUTTON and bool(mods & SHIFT_MODIFIER)) or btn == RIGHT_BUTTON:
+        if btn == LEFT_BUTTON and bool(mods & ALT_MODIFIER):
+            self._drag_mode = "light"
+        elif btn == MIDDLE_BUTTON or (btn == LEFT_BUTTON and bool(mods & SHIFT_MODIFIER)) or btn == RIGHT_BUTTON:
             self._drag_mode = "pan"
         elif btn == LEFT_BUTTON:
             self._drag_mode = "orbit"
@@ -1289,7 +1465,11 @@ class ViewportGLWidget(QOpenGLWidget):
     def _handle_pointer_move(self, pos: QPoint) -> None:
         delta = pos - self._last_mouse_pos
         self._last_mouse_pos = pos
-        if self._drag_mode == "orbit":
+        if self._drag_mode == "light":
+            self._light_yaw_deg += delta.x() * 0.6
+            self._light_pitch_deg = max(-80.0, min(85.0, self._light_pitch_deg - delta.y() * 0.6))
+            self.update()
+        elif self._drag_mode == "orbit":
             self._yaw_deg -= delta.x() * 0.45
             self._pitch_deg = max(-85.0, min(85.0, self._pitch_deg + delta.y() * 0.45))
             self.update()
@@ -1309,10 +1489,12 @@ class ViewportGLWidget(QOpenGLWidget):
             self.update()
 
     def _finish_pointer_drag(self) -> None:
-        was_dragging = self._drag_mode != "none"
+        prev_mode = self._drag_mode
         self._drag_mode = "none"
-        if was_dragging:
+        if prev_mode != "none":
             self.update()
+        if prev_mode == "light":
+            self.lightChanged.emit()
         restore_krita_canvas_focus()
 
     def mousePressEvent(self, event) -> None:

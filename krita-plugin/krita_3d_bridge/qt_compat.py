@@ -2,7 +2,7 @@
 """Compatibility layer supporting PyQt5 (Krita 5.x) and PyQt6."""
 
 try:
-    from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal
+    from PyQt6.QtCore import QEvent, QLineF, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal
     from PyQt6.QtGui import (
         QColor,
         QImage,
@@ -14,6 +14,8 @@ try:
         QOpenGLShader,
         QOpenGLShaderProgram,
         QOpenGLTexture,
+        QPainter,
+        QPen,
         QSurfaceFormat,
         QVector3D,
     )
@@ -84,8 +86,9 @@ try:
     GL_TEX_LINEAR_MIPMAP = QOpenGLTexture.Filter.LinearMipMapLinear
     GL_TEX_LINEAR = QOpenGLTexture.Filter.Linear
     FBO_COMBINED_DEPTH_STENCIL = QOpenGLFramebufferObject.Attachment.CombinedDepthStencil
+    PAINTER_ANTIALIASING = QPainter.RenderHint.Antialiasing
 except ImportError:
-    from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal  # type: ignore
+    from PyQt5.QtCore import QEvent, QLineF, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal  # type: ignore
     from PyQt5.QtGui import (  # type: ignore
         QColor,
         QImage,
@@ -97,6 +100,8 @@ except ImportError:
         QOpenGLShader,
         QOpenGLShaderProgram,
         QOpenGLTexture,
+        QPainter,
+        QPen,
         QSurfaceFormat,
         QVector3D,
     )
@@ -167,6 +172,7 @@ except ImportError:
     GL_TEX_LINEAR_MIPMAP = QOpenGLTexture.LinearMipMapLinear
     GL_TEX_LINEAR = QOpenGLTexture.Linear
     FBO_COMBINED_DEPTH_STENCIL = QOpenGLFramebufferObject.CombinedDepthStencil
+    PAINTER_ANTIALIASING = QPainter.Antialiasing
 
 
 def qimage_argb32_tight_bytes(image: QImage) -> bytes:
