@@ -48,6 +48,9 @@ from .mesh_data import (
     unpack_morph_delta_entries,
 )
 from .qt_compat import (
+    EVENT_TABLET_MOVE,
+    EVENT_TABLET_PRESS,
+    EVENT_TABLET_RELEASE,
     FBO_COMBINED_DEPTH_STENCIL,
     GL_BUFFER_INDEX,
     GL_BUFFER_VERTEX,
@@ -60,6 +63,8 @@ from .qt_compat import (
     GL_VERTEX_SHADER,
     LEFT_BUTTON,
     MIDDLE_BUTTON,
+    NO_FOCUS,
+    QApplication,
     QImage,
     QMatrix4x4,
     QOpenGLBuffer,
@@ -72,10 +77,46 @@ from .qt_compat import (
     QPoint,
     QSurfaceFormat,
     QVector3D,
+    QWidget,
     RIGHT_BUTTON,
     SHIFT_MODIFIER,
     pyqtSignal,
 )
+
+try:
+    from krita import Krita as _KritaApp
+except Exception:  # pragma: no cover - standalone test fallback
+    _KritaApp = None
+
+
+def _event_pos(event) -> QPoint:
+    if hasattr(event, "position"):
+        return event.position().toPoint()
+    return event.pos()
+
+
+def restore_krita_canvas_focus() -> None:
+    """Return Qt keyboard/tablet focus to Krita's active canvas widget.
+
+    Prevents QOpenGLWidget interactions from leaving focus trapped in the dock,
+    which can drop Krita back to integer mouse coordinates until a zoom event.
+    """
+    if _KritaApp is None:
+        return
+    try:
+        win = _KritaApp.instance().activeWindow()
+        qwin = win.qwindow() if win is not None else None
+        if qwin is None:
+            return
+        for w in qwin.findChildren(QWidget):
+            try:
+                if w.isVisible() and "canvas" in w.metaObject().className().lower():
+                    w.setFocus()
+                    return
+            except Exception:
+                continue
+    except Exception:
+        pass
 
 GL_FLOAT = 0x1406
 VERTEX_STRIDE = 32  # 8 * f32 (pos3 + normal3 + uv2)
@@ -258,6 +299,7 @@ class ViewportGLWidget(QOpenGLWidget):
             self.setFormat(fmt)
 
         self.setAcceptDrops(True)
+        self.setFocusPolicy(NO_FOCUS)
         self.setMinimumHeight(200)
 
         self._gl: Optional[GLDrawBackend] = None
@@ -512,6 +554,7 @@ class ViewportGLWidget(QOpenGLWidget):
                 GL_UNSIGNED_BYTE,
                 raw_bytes,
             )
+            gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
             gl.glBindTexture(GL_TEXTURE_2D, 0)
         finally:
             self.doneCurrent()
@@ -550,16 +593,22 @@ class ViewportGLWidget(QOpenGLWidget):
                     bs_idx in ch.morph_map for bs_idx in obj.blendshape_weights
                 ):
                     continue
-                apply_sparse_blendshapes(
+                vert_range = apply_sparse_blendshapes(
                     ch.base_floats,
                     ch.work_floats,
                     ch.dirty_indices,
                     ch.morph_map,
                     obj.blendshape_weights,
                 )
-                raw = ch.work_floats.tobytes()
+                if vert_range is None:
+                    continue
+                min_v, max_v = vert_range
+                start_f = min_v * 8
+                end_f = (max_v + 1) * 8
+                raw_slice = ch.work_floats[start_f:end_f].tobytes()
+                byte_offset = min_v * VERTEX_STRIDE
                 ch.vbo.bind()
-                ch.vbo.write(0, raw, len(raw))
+                ch.vbo.write(byte_offset, raw_slice, len(raw_slice))
                 ch.vbo.release()
         finally:
             self.doneCurrent()
@@ -675,6 +724,9 @@ class ViewportGLWidget(QOpenGLWidget):
         full_h = max(1, int(self.height() * dpr))
 
         sw, sh = compute_viewport_target_size(full_w, full_h, self._viewport_res_mode)
+        if self._drag_mode != "none" and self._viewport_res_mode in ("native", "1080p"):
+            sw = max(1, int(sw * 0.75))
+            sh = max(1, int(sh * 0.75))
         use_fbo = (sw != full_w or sh != full_h) and self._quad_prog is not None
         if use_fbo:
             if (
@@ -795,6 +847,8 @@ class ViewportGLWidget(QOpenGLWidget):
         prog.disableAttributeArray(1)
         prog.disableAttributeArray(2)
         prog.release()
+        gl.glBindTexture(GL_TEXTURE_2D, 0)
+        gl.glDisable(GL_CULL_FACE)
 
         if self._show_wire:
             self._draw_wireframe(gl, mvp)
@@ -825,6 +879,8 @@ class ViewportGLWidget(QOpenGLWidget):
         self._quad_ibo.release()
         self._quad_vbo.release()
         prog.release()
+        gl.glBindTexture(GL_TEXTURE_2D, 0)
+        gl.glEnable(GL_DEPTH_TEST)
 
     def _draw_grid(self, gl: GLDrawBackend, mvp: QMatrix4x4) -> None:
         if self._line_prog is None or self._grid_vbo is None or self._grid_ibo is None:
@@ -1085,10 +1141,8 @@ class ViewportGLWidget(QOpenGLWidget):
 
     # --- Orbit / Pan / Zoom & Drag-and-Drop ---
 
-    def mousePressEvent(self, event) -> None:
-        self._last_mouse_pos = event.pos()
-        btn = event.button()
-        mods = event.modifiers()
+    def _start_pointer_drag(self, pos: QPoint, btn, mods) -> None:
+        self._last_mouse_pos = pos
         if btn == MIDDLE_BUTTON or (btn == LEFT_BUTTON and bool(mods & SHIFT_MODIFIER)) or btn == RIGHT_BUTTON:
             self._drag_mode = "pan"
         elif btn == LEFT_BUTTON:
@@ -1096,9 +1150,9 @@ class ViewportGLWidget(QOpenGLWidget):
         else:
             self._drag_mode = "none"
 
-    def mouseMoveEvent(self, event) -> None:
-        delta = event.pos() - self._last_mouse_pos
-        self._last_mouse_pos = event.pos()
+    def _handle_pointer_move(self, pos: QPoint) -> None:
+        delta = pos - self._last_mouse_pos
+        self._last_mouse_pos = pos
         if self._drag_mode == "orbit":
             self._yaw_deg -= delta.x() * 0.45
             self._pitch_deg = max(-85.0, min(85.0, self._pitch_deg + delta.y() * 0.45))
@@ -1118,17 +1172,59 @@ class ViewportGLWidget(QOpenGLWidget):
             self._target += up * (delta.y() * pan_scale)
             self.update()
 
-    def mouseReleaseEvent(self, _event) -> None:
+    def _finish_pointer_drag(self) -> None:
+        was_dragging = self._drag_mode != "none"
         self._drag_mode = "none"
+        if was_dragging:
+            self.update()
+        restore_krita_canvas_focus()
 
-    def mouseDoubleClickEvent(self, _event) -> None:
+    def mousePressEvent(self, event) -> None:
+        self._start_pointer_drag(_event_pos(event), event.button(), event.modifiers())
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        self._handle_pointer_move(_event_pos(event))
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._finish_pointer_drag()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
         self.reset_camera()
+        event.accept()
+        restore_krita_canvas_focus()
 
     def wheelEvent(self, event) -> None:
         steps = event.angleDelta().y() / 120.0
         if steps != 0:
             self._distance = max(0.35, min(25.0, self._distance * (0.88 ** steps)))
             self.update()
+        event.accept()
+
+    def leaveEvent(self, event) -> None:
+        if self._drag_mode != "none":
+            self._drag_mode = "none"
+            self.update()
+        restore_krita_canvas_focus()
+        super().leaveEvent(event)
+
+    def tabletEvent(self, event) -> None:
+        ev_type = event.type()
+        if ev_type == EVENT_TABLET_PRESS:
+            self._start_pointer_drag(_event_pos(event), event.button(), event.modifiers())
+            event.accept()
+            return
+        if ev_type == EVENT_TABLET_MOVE:
+            self._handle_pointer_move(_event_pos(event))
+            event.accept()
+            return
+        if ev_type == EVENT_TABLET_RELEASE:
+            self._finish_pointer_drag()
+            event.accept()
+            return
+        event.ignore()
 
     def dragEnterEvent(self, event) -> None:
         mime = event.mimeData()

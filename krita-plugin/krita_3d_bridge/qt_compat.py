@@ -2,7 +2,7 @@
 """Compatibility layer supporting PyQt5 (Krita 5.x) and PyQt6."""
 
 try:
-    from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QTimer, Qt, pyqtSignal
+    from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal
     from PyQt6.QtGui import (
         QColor,
         QImage,
@@ -41,6 +41,10 @@ try:
     IMAGE_FORMAT_ARGB32 = QImage.Format.Format_ARGB32
     NO_BUTTON = Qt.MouseButton.NoButton
     LEFT_BUTTON = Qt.MouseButton.LeftButton
+    NO_FOCUS = Qt.FocusPolicy.NoFocus
+    EVENT_TABLET_PRESS = QEvent.Type.TabletPress
+    EVENT_TABLET_MOVE = QEvent.Type.TabletMove
+    EVENT_TABLET_RELEASE = QEvent.Type.TabletRelease
     MIDDLE_BUTTON = Qt.MouseButton.MiddleButton
     RIGHT_BUTTON = Qt.MouseButton.RightButton
     SHIFT_MODIFIER = Qt.KeyboardModifier.ShiftModifier
@@ -66,7 +70,7 @@ try:
     GL_TEX_LINEAR = QOpenGLTexture.Filter.Linear
     FBO_COMBINED_DEPTH_STENCIL = QOpenGLFramebufferObject.Attachment.CombinedDepthStencil
 except ImportError:
-    from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QTimer, Qt, pyqtSignal  # type: ignore
+    from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QThread, QTimer, Qt, pyqtSignal  # type: ignore
     from PyQt5.QtGui import (  # type: ignore
         QColor,
         QImage,
@@ -105,6 +109,10 @@ except ImportError:
     IMAGE_FORMAT_ARGB32 = QImage.Format_ARGB32
     NO_BUTTON = Qt.NoButton
     LEFT_BUTTON = Qt.LeftButton
+    NO_FOCUS = Qt.NoFocus
+    EVENT_TABLET_PRESS = QEvent.TabletPress
+    EVENT_TABLET_MOVE = QEvent.TabletMove
+    EVENT_TABLET_RELEASE = QEvent.TabletRelease
     MIDDLE_BUTTON = Qt.MiddleButton
     RIGHT_BUTTON = Qt.RightButton
     SHIFT_MODIFIER = Qt.ShiftModifier

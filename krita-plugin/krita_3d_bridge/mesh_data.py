@@ -190,16 +190,25 @@ def apply_sparse_blendshapes(
     dirty_indices: Set[int],
     morph_map: Dict[int, List[Tuple[int, float, float, float]]],
     active_weights: Dict[int, float],
-) -> None:
+) -> Optional[Tuple[int, int]]:
     """Apply active sparse blendshape position deltas onto work_floats in place.
 
     Only previously modified vertices and newly affected vertices are touched.
+    Returns the inclusive (min_v, max_v) vertex range modified, or None if no
+    vertices were touched.
     """
+    min_v: Optional[int] = None
+    max_v: Optional[int] = None
+
     for v_idx in dirty_indices:
         base_off = v_idx * VERTEX_STRIDE_FLOATS
         work_floats[base_off] = base_floats[base_off]
         work_floats[base_off + 1] = base_floats[base_off + 1]
         work_floats[base_off + 2] = base_floats[base_off + 2]
+        if min_v is None or v_idx < min_v:
+            min_v = v_idx
+        if max_v is None or v_idx > max_v:
+            max_v = v_idx
 
     next_dirty: Set[int] = set()
     for bs_idx, weight in active_weights.items():
@@ -214,9 +223,16 @@ def apply_sparse_blendshapes(
             work_floats[base_off + 1] += dy * weight
             work_floats[base_off + 2] += dz * weight
             next_dirty.add(v_idx)
+            if min_v is None or v_idx < min_v:
+                min_v = v_idx
+            if max_v is None or v_idx > max_v:
+                max_v = v_idx
 
     dirty_indices.clear()
     dirty_indices.update(next_dirty)
+    if min_v is None or max_v is None:
+        return None
+    return (min_v, max_v)
 
 
 def compute_strip_ranges(height: int, strip_height: int = 512) -> List[Tuple[int, int]]:
@@ -232,11 +248,54 @@ def compute_strip_ranges(height: int, strip_height: int = 512) -> List[Tuple[int
     return ranges
 
 
-def fast_strip_crc(raw_bytes: bytes, stride: int = 128) -> int:
-    """Fast strided CRC32 for dirty-strip detection without full buffer hashing."""
-    mv = memoryview(raw_bytes)
+def fast_strip_crc(raw_bytes: object, stride: int = 128) -> int:
+    """Fast strided CRC32 for dirty-strip detection without full buffer copies."""
+    try:
+        mv = memoryview(raw_bytes)  # type: ignore[arg-type]
+    except TypeError:
+        mv = memoryview(bytes(raw_bytes))  # type: ignore[arg-type]
     sample = bytes(mv[::stride])
-    return zlib.crc32(sample) ^ len(raw_bytes)
+    return zlib.crc32(sample) ^ len(mv)
+
+
+def compute_union_bounds_rect(
+    prev_rect: Optional[Tuple[int, int, int, int]],
+    cur_rect: Optional[Tuple[int, int, int, int]],
+    doc_w: int,
+    doc_h: int,
+    pad: int = 32,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Compute a padded clipped union of two (x, y, w, h) rects.
+
+    Returns None when both rects are empty or when the resulting union covers
+    more than 50% of the document area (signaling full-frame strip fallback).
+    """
+    if doc_w <= 0 or doc_h <= 0:
+        return None
+    valid: List[Tuple[int, int, int, int]] = []
+    for r in (prev_rect, cur_rect):
+        if r is not None and r[2] > 0 and r[3] > 0:
+            valid.append(r)
+    if not valid:
+        return None
+
+    x0 = min(r[0] for r in valid) - pad
+    y0 = min(r[1] for r in valid) - pad
+    x1 = max(r[0] + r[2] for r in valid) + pad
+    y1 = max(r[1] + r[3] for r in valid) + pad
+
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    x1 = min(doc_w, x1)
+    y1 = min(doc_h, y1)
+
+    w = x1 - x0
+    h = y1 - y0
+    if w <= 0 or h <= 0:
+        return None
+    if (w * h) * 2 > (doc_w * doc_h):
+        return None
+    return (x0, y0, w, h)
 
 
 def compute_viewport_target_size(full_w: int, full_h: int, mode: str) -> Tuple[int, int]:

@@ -11,6 +11,7 @@ from .mesh_data import (
     align_rect_to_divisor,
     compute_strip_ranges,
     compute_tex_divisor,
+    compute_union_bounds_rect,
     expand_mirrored_rects,
     fast_strip_crc,
 )
@@ -73,6 +74,32 @@ def _is_krita_action_checked(action_name: str) -> bool:
         return False
 
 
+def _active_node_key_and_bounds(
+    doc,
+) -> Optional[Tuple[str, Optional[Tuple[int, int, int, int]], bool]]:
+    """Return (node_key, (x, y, w, h) | None, is_paint_layer) for doc.activeNode()."""
+    try:
+        node = doc.activeNode()
+        if node is None:
+            return None
+        node_type = str(node.type()).lower()
+        is_paint = node_type == "paintlayer"
+        try:
+            uid = node.uniqueId()
+            node_key = str(uid.toString()) if hasattr(uid, "toString") else str(uid)
+        except Exception:
+            node_key = f"{node_type}:{node.name()}"
+        b = node.bounds()
+        rect: Optional[Tuple[int, int, int, int]] = None
+        if b is not None and not b.isEmpty():
+            bw, bh = int(b.width()), int(b.height())
+            if bw > 0 and bh > 0:
+                rect = (int(b.x()), int(b.y()), bw, bh)
+        return (node_key, rect, is_paint)
+    except Exception:
+        return None
+
+
 @dataclass
 class _PendingStroke:
     min_x: float
@@ -120,6 +147,7 @@ class KritaSyncManager(QObject):
         self._watched_doc_ids: Set[str] = set()
         self._strip_crcs: Dict[str, Dict[int, int]] = {}
         self._initialized_tex_dims: Dict[str, Tuple[int, int]] = {}
+        self._last_node_bounds: Dict[str, Tuple[str, Optional[Tuple[int, int, int, int]]]] = {}
         self._pending_jobs: List[_StripJob] = []
         self._filter_installed = False
 
@@ -183,6 +211,7 @@ class KritaSyncManager(QObject):
         self._max_tex_dim = val
         self._strip_crcs.clear()
         self._initialized_tex_dims.clear()
+        self._last_node_bounds.clear()
         self.sync_all_watched_now(force=True)
 
     def set_watched_doc_ids(self, doc_ids: Set[str]) -> None:
@@ -191,6 +220,7 @@ class KritaSyncManager(QObject):
             if k not in self._watched_doc_ids:
                 del self._strip_crcs[k]
                 self._initialized_tex_dims.pop(k, None)
+                self._last_node_bounds.pop(k, None)
         self._pending_jobs = [j for j in self._pending_jobs if j.doc_id in self._watched_doc_ids]
         if not self._watched_doc_ids:
             self._debounce_timer.stop()
@@ -387,11 +417,82 @@ class KritaSyncManager(QObject):
         if uploaded_count == 0:
             return False
 
+        node_info = _active_node_key_and_bounds(doc)
+        if node_info is not None:
+            self._last_node_bounds[doc_id] = (node_info[0], node_info[1])
+
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         suffix = f" x{uploaded_count}" if uploaded_count > 1 else ""
         self.syncFinished.emit(
             doc_id, tex_w, tex_h, f"brush {last_dw}x{last_dh}{suffix}", elapsed_ms
         )
+        return True
+
+    def _try_sync_active_node_bounds(self, doc_id: str) -> bool:
+        """Upload only the union of previous and current active layer bounds on small edits."""
+        t0 = time.perf_counter()
+        doc = self._find_doc(doc_id)
+        if doc is None:
+            return False
+
+        color_model = str(doc.colorModel()).upper()
+        color_depth = str(doc.colorDepth()).upper()
+        if color_model != "RGBA" or color_depth != "U8":
+            return False
+
+        doc_w = int(doc.width())
+        doc_h = int(doc.height())
+        if doc_w <= 0 or doc_h <= 0:
+            return False
+
+        div = compute_tex_divisor(doc_w, doc_h, self._max_tex_dim)
+        tex_w = max(1, doc_w // div)
+        tex_h = max(1, doc_h // div)
+        if self._initialized_tex_dims.get(doc_id) != (tex_w, tex_h):
+            return False
+
+        node_info = _active_node_key_and_bounds(doc)
+        if node_info is None:
+            return False
+        node_key, cur_rect, is_paint = node_info
+
+        prev_entry = self._last_node_bounds.get(doc_id)
+        self._last_node_bounds[doc_id] = (node_key, cur_rect)
+        if not is_paint or prev_entry is None:
+            return False
+
+        prev_key, prev_rect = prev_entry
+        if prev_key != node_key:
+            return False
+
+        union_rect = compute_union_bounds_rect(prev_rect, cur_rect, doc_w, doc_h, pad=32)
+        if union_rect is None:
+            return False
+
+        aligned = align_rect_to_divisor(
+            union_rect[0], union_rect[1], union_rect[2], union_rect[3], doc_w, doc_h, div
+        )
+        if aligned is None:
+            return False
+
+        sx, sy, sw, sh, dx, dy, dw, dh = aligned
+        raw_ba = doc.rootNode().projectionPixelData(sx, sy, sw, sh)
+        if len(raw_ba) != sw * sh * 4:
+            del raw_ba
+            return False
+        upload_bytes = self._downscale_raw_bgra(raw_ba, sw, sh, dw, dh, div)
+        del raw_ba
+        if len(upload_bytes) != dw * dh * 4:
+            return False
+
+        crc_map = self._strip_crcs.setdefault(doc_id, {})
+        for strip_y in list(crc_map.keys()):
+            if strip_y < sy + sh and strip_y + STRIP_HEIGHT_PX > sy:
+                crc_map.pop(strip_y, None)
+
+        self.rectUpdated.emit(doc_id, tex_w, tex_h, dx, dy, dw, dh, upload_bytes, True)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        self.syncFinished.emit(doc_id, tex_w, tex_h, f"layer {dw}x{dh}", elapsed_ms)
         return True
 
     def _on_strip_tick(self) -> None:
@@ -418,13 +519,12 @@ class KritaSyncManager(QObject):
         while job.cursor < len(job.strips):
             y, strip_h = job.strips[job.cursor]
             raw_ba = root_node.projectionPixelData(0, y, job.doc_w, strip_h)
-            raw_bytes = bytes(raw_ba)
-            if len(raw_bytes) != job.doc_w * strip_h * 4:
+            if len(raw_ba) != job.doc_w * strip_h * 4:
                 del raw_ba
                 job.cursor += 1
                 continue
 
-            crc = fast_strip_crc(raw_bytes)
+            crc = fast_strip_crc(raw_ba)
             prev_crc = crc_map.get(y)
             if not job.force and prev_crc == crc:
                 del raw_ba
@@ -448,7 +548,7 @@ class KritaSyncManager(QObject):
                 upload_bytes = self._downscale_raw_bgra(raw_ba, sw, sh, dw, dh, job.div)
             else:
                 dx, dy, dw, dh = 0, y, job.doc_w, strip_h
-                upload_bytes = raw_bytes
+                upload_bytes = bytes(raw_ba)
             del raw_ba
 
             if len(upload_bytes) != dw * dh * 4:
@@ -474,6 +574,9 @@ class KritaSyncManager(QObject):
 
         elapsed_ms = int((time.perf_counter() - job.start_time) * 1000)
         self._initialized_tex_dims[job.doc_id] = (job.tex_w, job.tex_h)
+        node_info = _active_node_key_and_bounds(doc)
+        if node_info is not None:
+            self._last_node_bounds[job.doc_id] = (node_info[0], node_info[1])
         self._pending_jobs.pop(0)
         self.syncFinished.emit(
             job.doc_id,
@@ -599,6 +702,8 @@ class KritaSyncManager(QObject):
                 if stroke is not None and not force_strips:
                     if self._try_sync_brush_rects(active_id, stroke):
                         return
+                if force_strips and self._try_sync_active_node_bounds(active_id):
+                    return
                 self._enqueue_doc_job(active_id, force=False)
                 return
 

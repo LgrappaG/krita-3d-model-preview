@@ -15,6 +15,7 @@ from krita_3d_bridge.mesh_data import (  # noqa: E402
     build_wireframe_indices_u16,
     compute_strip_ranges,
     compute_tex_divisor,
+    compute_union_bounds_rect,
     compute_viewport_target_size,
     expand_mirrored_rects,
     fast_strip_crc,
@@ -78,18 +79,23 @@ class MeshDataAndGLTests(unittest.TestCase):
             1: [(0, 0.5, 0.0, 0.0), (1, 0.0, 2.0, 0.0)],
         }
 
-        apply_sparse_blendshapes(base, work, dirty, morph_map, {0: 0.5, 1: 1.0})
+        rng1 = apply_sparse_blendshapes(base, work, dirty, morph_map, {0: 0.5, 1: 1.0})
+        self.assertEqual(rng1, (0, 1))
         self.assertAlmostEqual(work[0], 1.5, places=5)
         self.assertAlmostEqual(work[1], 1.5, places=5)
         self.assertAlmostEqual(work[VERTEX_STRIDE_FLOATS + 1], 2.0, places=5)
         self.assertEqual(dirty, {0, 1})
 
-        # Reset back to base
-        apply_sparse_blendshapes(base, work, dirty, morph_map, {})
+        # Reset back to base touches previously dirty range, subsequent call returns None
+        rng2 = apply_sparse_blendshapes(base, work, dirty, morph_map, {})
+        self.assertEqual(rng2, (0, 1))
         self.assertAlmostEqual(work[0], 1.0, places=5)
         self.assertAlmostEqual(work[1], 2.0, places=5)
         self.assertAlmostEqual(work[VERTEX_STRIDE_FLOATS + 1], 0.0, places=5)
         self.assertEqual(dirty, set())
+
+        rng3 = apply_sparse_blendshapes(base, work, dirty, morph_map, {})
+        self.assertIsNone(rng3)
 
     def test_strip_ranges_and_dirty_crc_detection(self) -> None:
         self.assertEqual(
@@ -100,11 +106,29 @@ class MeshDataAndGLTests(unittest.TestCase):
 
         strip_a = bytearray(b"\x10" * (2048 * 4))
         strip_b = bytearray(strip_a)
-        self.assertEqual(fast_strip_crc(bytes(strip_a)), fast_strip_crc(bytes(strip_b)))
+        crc_bytes = fast_strip_crc(bytes(strip_a))
+        self.assertEqual(crc_bytes, fast_strip_crc(strip_b))
+        self.assertEqual(crc_bytes, fast_strip_crc(memoryview(strip_a)))
+        self.assertEqual(fast_strip_crc(strip_a), fast_strip_crc(strip_b))
 
         # Mutate a single pixel aligned on stride boundary -> CRC changes
         strip_b[128] = 0x99
-        self.assertNotEqual(fast_strip_crc(bytes(strip_a)), fast_strip_crc(bytes(strip_b)))
+        self.assertNotEqual(fast_strip_crc(strip_a), fast_strip_crc(strip_b))
+
+    def test_compute_union_bounds_rect_and_threshold(self) -> None:
+        self.assertIsNone(compute_union_bounds_rect(None, None, 2048, 2048))
+        self.assertEqual(
+            compute_union_bounds_rect((100, 100, 40, 40), (150, 110, 30, 30), 2048, 2048, pad=32),
+            (68, 68, 144, 104),
+        )
+        self.assertEqual(
+            compute_union_bounds_rect((0, 0, 20, 20), None, 2048, 2048, pad=32),
+            (0, 0, 52, 52),
+        )
+        # Union larger than 50% of canvas returns None -> strip fallback
+        self.assertIsNone(
+            compute_union_bounds_rect((0, 0, 1500, 1500), (0, 0, 1500, 1500), 2048, 2048)
+        )
 
     def test_viewport_and_texture_caps_and_rect_alignment(self) -> None:
         self.assertEqual(compute_viewport_target_size(3840, 2160, "native"), (3840, 2160))

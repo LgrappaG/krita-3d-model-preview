@@ -11,6 +11,7 @@ from .krita_sync import KritaSyncManager
 from .mesh_data import ObjectData, SceneData, load_model_via_helper
 from .qt_compat import (
     HORIZONTAL_ORIENTATION,
+    NO_FOCUS,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -24,12 +25,30 @@ from .qt_compat import (
     QSlider,
     QSplitter,
     QTabWidget,
+    QThread,
     QTimer,
     QVBoxLayout,
     QWidget,
     VERTICAL_ORIENTATION,
+    pyqtSignal,
 )
 from .viewport_gl import ViewportGLWidget
+
+
+class _ModelLoadWorker(QThread):
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path: str, parent=None) -> None:
+        super().__init__(parent)
+        self._path = path
+
+    def run(self) -> None:
+        try:
+            scene = load_model_via_helper(self._path)
+            self.loaded.emit(scene)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 @dataclass
@@ -79,6 +98,8 @@ class Krita3DViewerDocker(DockWidget):
         self._bs_rows: Dict[int, _BlendShapeRowRefs] = {}
         self._bs_weights_by_obj: Dict[int, Dict[int, float]] = {}
         self._populating_combos = False
+        self._load_seq = 0
+        self._active_workers: Set[_ModelLoadWorker] = set()
 
         self._sync = KritaSyncManager(parent=self, ignored_widget=self)
         self._sync.rectUpdated.connect(self._on_krita_rect_updated)
@@ -95,19 +116,23 @@ class Krita3DViewerDocker(DockWidget):
         bar1 = QHBoxLayout()
         bar1.setSpacing(4)
         self._load_btn = QPushButton("Load Model")
+        self._load_btn.setFocusPolicy(NO_FOCUS)
         self._load_btn.clicked.connect(self._on_open_model_dialog)
 
         self._shade_combo = QComboBox()
+        self._shade_combo.setFocusPolicy(NO_FOCUS)
         self._shade_combo.addItem("Unlit", 0)
         self._shade_combo.addItem("Lit", 1)
         self._shade_combo.addItem("Clay", 2)
         self._shade_combo.currentIndexChanged.connect(self._on_shade_changed)
 
         self._wire_btn = QPushButton("Wire")
+        self._wire_btn.setFocusPolicy(NO_FOCUS)
         self._wire_btn.setCheckable(True)
         self._wire_btn.toggled.connect(self._on_wire_toggled)
 
         self._grid_btn = QPushButton("Grid")
+        self._grid_btn.setFocusPolicy(NO_FOCUS)
         self._grid_btn.setCheckable(True)
         self._grid_btn.setChecked(True)
         self._grid_btn.toggled.connect(self._on_grid_toggled)
@@ -121,19 +146,23 @@ class Krita3DViewerDocker(DockWidget):
         bar2 = QHBoxLayout()
         bar2.setSpacing(4)
         self._reset_btn = QPushButton("Reset")
+        self._reset_btn.setFocusPolicy(NO_FOCUS)
         self._reset_btn.clicked.connect(self._on_reset_camera)
 
         self._panel_btn = QPushButton("Panel")
+        self._panel_btn.setFocusPolicy(NO_FOCUS)
         self._panel_btn.setCheckable(True)
         self._panel_btn.setChecked(True)
         self._panel_btn.toggled.connect(self._on_toggle_panel)
 
         self._msaa_btn = QPushButton("MSAA")
+        self._msaa_btn.setFocusPolicy(NO_FOCUS)
         self._msaa_btn.setCheckable(True)
         self._msaa_btn.setToolTip("Toggle 4x MSAA anti-aliasing")
         self._msaa_btn.toggled.connect(self._on_toggle_msaa)
 
         self._viewport_cap_combo = QComboBox()
+        self._viewport_cap_combo.setFocusPolicy(NO_FOCUS)
         self._viewport_cap_combo.setToolTip("Viewport render resolution cap")
         self._viewport_cap_combo.addItem("VP: Native", "native")
         self._viewport_cap_combo.addItem("VP: 1080p", "1080p")
@@ -142,6 +171,7 @@ class Krita3DViewerDocker(DockWidget):
         self._viewport_cap_combo.currentIndexChanged.connect(self._on_viewport_cap_changed)
 
         self._tex_cap_combo = QComboBox()
+        self._tex_cap_combo.setFocusPolicy(NO_FOCUS)
         self._tex_cap_combo.setToolTip("Max 3D texture resolution (lower saves VRAM)")
         self._tex_cap_combo.addItem("Tex: Native", 0)
         self._tex_cap_combo.addItem("Tex: 2K", 2048)
@@ -161,6 +191,7 @@ class Krita3DViewerDocker(DockWidget):
         self._splitter.addWidget(self._viewport)
 
         self._tabs = QTabWidget()
+        self._tabs.setFocusPolicy(NO_FOCUS)
         self._tabs.addTab(self._build_objects_tab(), "Objects")
         self._tabs.addTab(self._build_materials_tab(), "Materials")
         self._tabs.addTab(self._build_blendshapes_tab(), "Blendshapes")
@@ -195,10 +226,12 @@ class Krita3DViewerDocker(DockWidget):
         self._obj_filter.textChanged.connect(self._apply_object_filter)
 
         show_all_btn = QPushButton("Show All")
+        show_all_btn.setFocusPolicy(NO_FOCUS)
         show_all_btn.setToolTip("Show all hidden objects")
         show_all_btn.clicked.connect(self._on_show_all_objects)
 
         restore_btn = QPushButton("Restore")
+        restore_btn.setFocusPolicy(NO_FOCUS)
         restore_btn.setToolTip("Restore all removed objects")
         restore_btn.clicked.connect(self._on_restore_all_objects)
 
@@ -227,6 +260,7 @@ class Krita3DViewerDocker(DockWidget):
         top = QHBoxLayout()
         top.setSpacing(4)
         self._sync_mode_combo = QComboBox()
+        self._sync_mode_combo.setFocusPolicy(NO_FOCUS)
         self._sync_mode_combo.setToolTip("Krita texture sync behavior")
         self._sync_mode_combo.addItem("Auto (Brush Rect)", (80, 250))
         self._sync_mode_combo.addItem("Relaxed (600ms)", (250, 600))
@@ -234,9 +268,11 @@ class Krita3DViewerDocker(DockWidget):
         self._sync_mode_combo.currentIndexChanged.connect(self._on_sync_mode_changed)
 
         sync_now_btn = QPushButton("Sync Now")
+        sync_now_btn.setFocusPolicy(NO_FOCUS)
         sync_now_btn.clicked.connect(lambda: self._sync.sync_all_watched_now(force=True))
 
         refresh_docs_btn = QPushButton("Refresh")
+        refresh_docs_btn.setFocusPolicy(NO_FOCUS)
         refresh_docs_btn.setToolTip("Refresh open Krita documents")
         refresh_docs_btn.clicked.connect(self._refresh_material_combos)
 
@@ -265,9 +301,11 @@ class Krita3DViewerDocker(DockWidget):
         top = QHBoxLayout()
         top.setSpacing(4)
         self._bs_obj_combo = QComboBox()
+        self._bs_obj_combo.setFocusPolicy(NO_FOCUS)
         self._bs_obj_combo.currentIndexChanged.connect(self._on_bs_object_changed)
 
         reset_all_btn = QPushButton("Reset All")
+        reset_all_btn.setFocusPolicy(NO_FOCUS)
         reset_all_btn.clicked.connect(self._on_reset_all_blendshapes)
 
         top.addWidget(self._bs_obj_combo, 1)
@@ -281,6 +319,7 @@ class Krita3DViewerDocker(DockWidget):
         self._bs_filter.textChanged.connect(self._apply_blendshape_filter)
 
         self._bs_active_only_chk = QCheckBox("Active Only")
+        self._bs_active_only_chk.setFocusPolicy(NO_FOCUS)
         self._bs_active_only_chk.toggled.connect(self._apply_blendshape_filter)
 
         flt.addWidget(self._bs_filter, 1)
@@ -316,13 +355,32 @@ class Krita3DViewerDocker(DockWidget):
             self.load_model_from_path(path)
 
     def load_model_from_path(self, path: str) -> None:
+        self._load_seq += 1
+        seq = self._load_seq
+        self._load_btn.setEnabled(False)
         self._set_status_info(f"Loading: {os.path.basename(path)}...")
-        try:
-            scene = load_model_via_helper(path)
-        except Exception as exc:
-            self._set_status_error(f"Failed to load model: {exc}")
-            return
 
+        worker = _ModelLoadWorker(path, self)
+        self._active_workers.add(worker)
+        worker.loaded.connect(lambda scene, s=seq: self._on_model_loaded(s, scene))
+        worker.failed.connect(lambda err, s=seq: self._on_model_load_failed(s, err))
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+        worker.start()
+
+    def _on_worker_finished(self, worker: _ModelLoadWorker) -> None:
+        self._active_workers.discard(worker)
+        worker.deleteLater()
+
+    def _on_model_load_failed(self, seq: int, err: str) -> None:
+        if seq != self._load_seq:
+            return
+        self._load_btn.setEnabled(True)
+        self._set_status_error(f"Failed to load model: {err}")
+
+    def _on_model_loaded(self, seq: int, scene: SceneData) -> None:
+        if seq != self._load_seq:
+            return
+        self._load_btn.setEnabled(True)
         self._scene = scene
         self._mat_images.clear()
         self._bs_weights_by_obj = {
@@ -366,16 +424,19 @@ class Krita3DViewerDocker(DockWidget):
             row.setSpacing(4)
 
             chk = QCheckBox(f"{obj.name} ({obj.triangle_count:,})")
+            chk.setFocusPolicy(NO_FOCUS)
             chk.setChecked(True)
             chk.toggled.connect(
                 lambda checked, oid=obj.id: self._viewport.set_object_visible(oid, checked)
             )
 
             solo_btn = QPushButton("Solo")
+            solo_btn.setFocusPolicy(NO_FOCUS)
             solo_btn.setMaximumWidth(42)
             solo_btn.clicked.connect(lambda _=False, oid=obj.id: self._on_solo_object(oid))
 
             rm_btn = QPushButton("×")
+            rm_btn.setFocusPolicy(NO_FOCUS)
             rm_btn.setMaximumWidth(26)
             rm_btn.setToolTip("Remove from scene")
             rm_btn.clicked.connect(lambda _=False, oid=obj.id: self._on_remove_object(oid))
@@ -466,10 +527,12 @@ class Krita3DViewerDocker(DockWidget):
             src_row = QHBoxLayout()
             src_row.setSpacing(4)
             combo = QComboBox()
+            combo.setFocusPolicy(NO_FOCUS)
             combo.currentIndexChanged.connect(
                 lambda _idx, mid=mat.id: self._on_material_combo_changed(mid)
             )
             png_btn = QPushButton("PNG...")
+            png_btn.setFocusPolicy(NO_FOCUS)
             png_btn.setMaximumWidth(56)
             png_btn.clicked.connect(lambda _=False, mid=mat.id: self._on_pick_texture_file(mid))
             src_row.addWidget(combo, 1)
@@ -478,7 +541,9 @@ class Krita3DViewerDocker(DockWidget):
 
             flags_row = QHBoxLayout()
             ds_chk = QCheckBox("2-Sided")
+            ds_chk.setFocusPolicy(NO_FOCUS)
             ac_chk = QCheckBox("Alpha Clip")
+            ac_chk.setFocusPolicy(NO_FOCUS)
             ds_chk.toggled.connect(lambda _=False, mid=mat.id: self._on_material_flags_changed(mid))
             ac_chk.toggled.connect(lambda _=False, mid=mat.id: self._on_material_flags_changed(mid))
             flags_row.addWidget(ds_chk)
@@ -693,6 +758,7 @@ class Krita3DViewerDocker(DockWidget):
 
             pct_val = int(round(weights.get(bs.index, 0.0) * 100.0))
             slider = QSlider(HORIZONTAL_ORIENTATION)
+            slider.setFocusPolicy(NO_FOCUS)
             slider.setRange(0, 100)
             slider.setValue(pct_val)
 
@@ -824,6 +890,10 @@ class Krita3DViewerDocker(DockWidget):
         self._status_label.setText(text)
 
     def closeEvent(self, event) -> None:
+        self._load_seq += 1
+        for worker in list(self._active_workers):
+            worker.wait(2000)
+        self._active_workers.clear()
         self._sync.shutdown()
         self._viewport.cleanup_gl()
         super().closeEvent(event)
