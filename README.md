@@ -1,0 +1,59 @@
+# Krita 3D Model Preview
+
+Native **in-Krita 3D viewport dock** (`PyQt5 QOpenGLWidget` + Rust `ufbx`/`gltf`/`tobj` mesh loader) for previewing `.fbx`, `.glb`, `.gltf`, and `.obj` models directly inside Krita with per-object visibility/removal and manual live texture assignment.
+
+## Features
+- **Runs directly inside Krita** (`Settings → Dockers → 3D Model Preview`) — no external companion app needed.
+- **Zero-lag sync:** Only reads Krita canvas pixels on pen/mouse release (`MouseButtonRelease` / `TabletRelease`), never mid-stroke.
+- **Multi-format mesh support:** `.fbx`, `.glb`, `.gltf`, and `.obj` parsed via a fast Rust helper (`ufbx`, `gltf`, `tobj`).
+- **Object Outliner (`Objects` tab):** Search/filter objects in multi-mesh models, toggle visibility, **Solo**, **Remove (`×`)**, **Show All**, or **Restore**.
+- **Manual Texture Assignment (`Materials` tab):** Zero auto-matching — every material slot defaults to `None`. Bind any open Krita document or pick a local image (`PNG`/`JPG`/`TGA`/`WEBP`/`BMP`), plus per-material `2-Sided` and `Alpha Clip`.
+- **Shading & Viewport Controls:** `Unlit`, `Lit`, `Clay`, `Wire` (UV wireframe overlay), `Grid`, and `2K Fast` / `4K Full` sync quality.
+
+---
+
+## Quick Install (Windows Release ZIP — No Rust Required)
+
+1. Download `krita-3d-model-preview-vX.Y.Z-windows-x64.zip` from **Releases** and extract it.
+2. Run the installer script inside the extracted folder:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install_plugin.ps1
+   ```
+3. Open **Krita**:
+   - Go to **Settings → Configure Krita... → Python Plugin Manager**, check **Krita 3D Texture Viewer**, and restart Krita.
+   - Open **Settings → Dockers → 3D Model Preview**.
+
+---
+
+## Build & Install from Source (Windows)
+
+Requirements: Rust (`cargo`), Python 3, and Krita 5.x.
+
+```powershell
+# 1. Build the Rust mesh loader
+cd mesh-loader
+cargo build --release
+cd ..
+
+# 2. Install plugin + helper binary into %APPDATA%\krita\pykrita
+powershell -ExecutionPolicy Bypass -File .\krita-plugin\install_plugin.ps1
+```
+
+To package a redistributable Windows release ZIP:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version v0.1.0
+```
+
+---
+
+## Viewport Controls
+- **Orbit:** Left-click + drag
+- **Pan:** Middle-click + drag, Right-click + drag, or `Shift` + Left-click + drag
+- **Zoom:** Mouse wheel
+- **Reset Camera:** Double-click viewport or click **Reset**
+- **Load Model:** Drag & drop `.fbx`, `.glb`, `.gltf`, or `.obj` into the viewport, or click **Load Model**
+
+---
+
+## License
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

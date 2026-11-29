@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build and test mesh-loader
+        working-directory: mesh-loader
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Run Python tests
+        run: python -m unittest discover -s krita-plugin/tests -v
+
+      - name: Package Windows x64 Release ZIP
+        shell: pwsh
+        run: ./scripts/package_release.ps1 -Version "${{ github.ref_name }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/krita-3d-model-preview-${{ github.ref_name }}-windows-x64.zip
+          generate_release_notes: true

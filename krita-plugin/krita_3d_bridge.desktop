@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=krita_3d_bridge
+Name=Krita 3D Texture Viewer
+Comment=Native in-Krita 3D model preview dock with object outliner and manual texture assignment

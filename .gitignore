@@ -1,0 +1,19 @@
+# Rust build artifacts
+mesh-loader/target/
+
+# Release packaging output
+dist/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Prebuilt helper binary staged inside plugin dir
+krita-plugin/krita_3d_bridge/bin/
+
+# IDE / OS junk
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

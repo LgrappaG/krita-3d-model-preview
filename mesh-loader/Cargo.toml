@@ -1,0 +1,16 @@
+[package]
+name = "krita_3d_loader"
+version = "0.1.0"
+edition = "2021"
+description = "Fast FBX/GLB/GLTF/OBJ to K3M mesh loader for Krita 3D Model Preview"
+
+[[bin]]
+name = "krita_3d_loader"
+path = "src/main.rs"
+
+[dependencies]
+gltf = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tobj = "4.0"
+ufbx = "0.11"

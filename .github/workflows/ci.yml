@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test and build Rust mesh-loader
+        working-directory: mesh-loader
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Run Python unit tests and syntax check
+        run: |
+          python -m unittest discover -s krita-plugin/tests -v
+          python -m py_compile krita-plugin/krita_3d_bridge/__init__.py krita-plugin/krita_3d_bridge/qt_compat.py krita-plugin/krita_3d_bridge/gl_backend.py krita-plugin/krita_3d_bridge/mesh_data.py krita-plugin/krita_3d_bridge/viewport_gl.py krita-plugin/krita_3d_bridge/krita_sync.py krita-plugin/krita_3d_bridge/viewer_docker.py
