@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Zero-lag interruptible Brush Dirty-Rect + Strip fallback Krita document sync manager."""
+"""Zero-lag interruptible Brush Dirty-Rect + 2D Tile fallback Krita document sync manager."""
 
 import time
 from dataclasses import dataclass
@@ -9,13 +9,19 @@ from krita import Krita
 
 from .mesh_data import (
     align_rect_to_divisor,
-    compute_strip_ranges,
+    append_stroke_point,
+    compute_adaptive_debounce_ms,
     compute_tex_divisor,
+    compute_tile_grid,
     compute_union_bounds_rect,
     expand_mirrored_rects,
     fast_strip_crc,
+    merge_overlapping_rects,
 )
 from .qt_compat import (
+    ALT_MODIFIER,
+    CTRL_MODIFIER,
+    EVENT_KEY_PRESS,
     EVENT_KEY_RELEASE,
     EVENT_MOUSE_MOVE,
     EVENT_MOUSE_PRESS,
@@ -26,6 +32,8 @@ from .qt_compat import (
     FAST_TRANSFORMATION,
     IGNORE_ASPECT_RATIO,
     IMAGE_FORMAT_ARGB32,
+    KEY_SPACE,
+    LEFT_BUTTON,
     NO_BUTTON,
     QApplication,
     QImage,
@@ -33,13 +41,16 @@ from .qt_compat import (
     QPointF,
     QTimer,
     QWidget,
+    is_mutating_key_event,
     pyqtSignal,
     qimage_argb32_tight_bytes,
 )
 
-STRIP_HEIGHT_PX = 512
+TILE_SIZE_PX = 512
 STRIP_TICK_INTERVAL_MS = 4
-MAX_SKIPPED_STRIPS_PER_TICK = 4
+MAX_SKIPPED_TILES_PER_TICK = 16
+MAX_UPLOADED_TILES_PER_TICK = 2
+MAX_STROKE_CHUNKS = 6
 
 
 def document_stable_id(doc) -> str:
@@ -64,6 +75,16 @@ def _is_canvas_widget(obj) -> bool:
         return "canvas" in obj.metaObject().className().lower()
     except Exception:
         return False
+
+
+def _event_pos_xy(event) -> Optional[Tuple[float, float]]:
+    if hasattr(event, "position"):
+        p = event.position()
+        return (float(p.x()), float(p.y()))
+    if hasattr(event, "pos"):
+        p = event.pos()
+        return (float(p.x()), float(p.y()))
+    return None
 
 
 def _is_krita_action_checked(action_name: str) -> bool:
@@ -101,15 +122,7 @@ def _active_node_key_and_bounds(
 
 
 @dataclass
-class _PendingStroke:
-    min_x: float
-    min_y: float
-    max_x: float
-    max_y: float
-
-
-@dataclass
-class _StripJob:
+class _TileJob:
     doc_id: str
     force: bool
     doc_w: int
@@ -117,15 +130,15 @@ class _StripJob:
     div: int
     tex_w: int
     tex_h: int
-    strips: List[Tuple[int, int]]
+    tiles: List[Tuple[int, int, int, int]]
     cursor: int
     changed_count: int
     start_time: float
 
 
 class KritaSyncManager(QObject):
-    # doc_id, tex_w, tex_h, dx, dy, dw, dh, raw_bytes, is_bgra
-    rectUpdated = pyqtSignal(str, int, int, int, int, int, int, bytes, bool)
+    # doc_id, tex_w, tex_h, list[(dx, dy, dw, dh, pixel_payload)], is_bgra
+    rectsBatchUpdated = pyqtSignal(str, int, int, object, bool)
     # doc_id, tex_w, tex_h, summary_label, elapsed_ms
     syncFinished = pyqtSignal(str, int, int, str, int)
     # Fallback for non-RGBA/U8 documents
@@ -136,26 +149,35 @@ class KritaSyncManager(QObject):
         self,
         parent: Optional[QObject] = None,
         ignored_widget: Optional[QWidget] = None,
+        visibility_widget: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._ignored_widget = ignored_widget
+        self._visibility_widget = visibility_widget
+        self._dirty_while_hidden = False
+
         self._auto_sync = True
-        self._brush_debounce_ms = 80
-        self._strip_debounce_ms = 250
+        self._base_brush_debounce_ms = 80
+        self._base_strip_debounce_ms = 250
+        self._sync_ema_ms = 0.0
         self._max_tex_dim = 0  # 0 = Native, 2048 = 2K, 1024 = 1K
 
         self._watched_doc_ids: Set[str] = set()
-        self._strip_crcs: Dict[str, Dict[int, int]] = {}
+        self._tile_crcs: Dict[str, Dict[Tuple[int, int], int]] = {}
         self._initialized_tex_dims: Dict[str, Tuple[int, int]] = {}
         self._last_node_bounds: Dict[str, Tuple[str, Optional[Tuple[int, int, int, int]]]] = {}
-        self._pending_jobs: List[_StripJob] = []
+        self._pending_jobs: List[_TileJob] = []
         self._filter_installed = False
 
         self._stroke_active = False
         self._stroke_on_canvas = False
-        self._stroke_bbox: Optional[_PendingStroke] = None
-        self._pending_stroke: Optional[_PendingStroke] = None
+        self._stroke_chunks: List[Tuple[float, float, float, float]] = []
+        self._stroke_last_pt: Optional[Tuple[float, float]] = None
+        self._pending_stroke_chunks: List[Tuple[float, float, float, float]] = []
         self._force_strip_scan = False
+        self._space_held = False
+        self._ignore_current_release = False
+        self._pending_key_mutation = False
 
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
@@ -186,6 +208,35 @@ class KritaSyncManager(QObject):
     def _on_docs_changed(self, *_args) -> None:
         self.documentsChanged.emit()
 
+    def set_visibility_widget(self, widget: Optional[QWidget]) -> None:
+        self._visibility_widget = widget
+
+    def on_visibility_changed(self, visible: bool) -> None:
+        if visible and self._dirty_while_hidden and self._auto_sync and self._watched_doc_ids:
+            self._dirty_while_hidden = False
+            self.sync_all_watched_now(force=False)
+
+    def _is_viewport_visible(self) -> bool:
+        if self._visibility_widget is None:
+            return True
+        try:
+            return bool(self._visibility_widget.isVisible())
+        except Exception:
+            return True
+
+    def _record_sync_cost(self, elapsed_ms: int) -> None:
+        val = max(0.0, float(elapsed_ms))
+        if self._sync_ema_ms <= 0.0:
+            self._sync_ema_ms = val
+        else:
+            self._sync_ema_ms = 0.7 * self._sync_ema_ms + 0.3 * val
+
+    def _effective_brush_debounce_ms(self) -> int:
+        return compute_adaptive_debounce_ms(self._base_brush_debounce_ms, self._sync_ema_ms)
+
+    def _effective_strip_debounce_ms(self) -> int:
+        return compute_adaptive_debounce_ms(self._base_strip_debounce_ms, self._sync_ema_ms)
+
     def shutdown(self) -> None:
         self._debounce_timer.stop()
         self._strip_timer.stop()
@@ -201,24 +252,26 @@ class KritaSyncManager(QObject):
             self._debounce_timer.stop()
 
     def set_sync_delays(self, brush_ms: int, strip_ms: int) -> None:
-        self._brush_debounce_ms = max(40, int(brush_ms))
-        self._strip_debounce_ms = max(80, int(strip_ms))
+        self._base_brush_debounce_ms = max(40, int(brush_ms))
+        self._base_strip_debounce_ms = max(80, int(strip_ms))
+        self._sync_ema_ms = 0.0
 
     def set_max_tex_dim(self, max_dim: int) -> None:
         val = max(0, int(max_dim))
         if val == self._max_tex_dim:
             return
         self._max_tex_dim = val
-        self._strip_crcs.clear()
+        self._tile_crcs.clear()
         self._initialized_tex_dims.clear()
         self._last_node_bounds.clear()
+        self._sync_ema_ms = 0.0
         self.sync_all_watched_now(force=True)
 
     def set_watched_doc_ids(self, doc_ids: Set[str]) -> None:
         self._watched_doc_ids = set(doc_ids)
-        for k in list(self._strip_crcs.keys()):
+        for k in list(self._tile_crcs.keys()):
             if k not in self._watched_doc_ids:
-                del self._strip_crcs[k]
+                del self._tile_crcs[k]
                 self._initialized_tex_dims.pop(k, None)
                 self._last_node_bounds.pop(k, None)
         self._pending_jobs = [j for j in self._pending_jobs if j.doc_id in self._watched_doc_ids]
@@ -252,14 +305,31 @@ class KritaSyncManager(QObject):
         for doc_id in list(self._watched_doc_ids):
             self._enqueue_doc_job(doc_id, force=force)
 
-    def _downscale_raw_bgra(
+    def _prepare_pixel_payload(
         self, raw_ba, sw: int, sh: int, dw: int, dh: int, div: int
-    ) -> bytes:
+    ) -> Optional[object]:
         if div <= 1 or (sw == dw and sh == dh):
-            return bytes(raw_ba)
+            if len(raw_ba) != sw * sh * 4:
+                return None
+            return raw_ba
         wrapped = QImage(raw_ba, sw, sh, sw * 4, IMAGE_FORMAT_ARGB32)
         scaled = wrapped.scaled(dw, dh, IGNORE_ASPECT_RATIO, FAST_TRANSFORMATION)
-        return qimage_argb32_tight_bytes(scaled)
+        if scaled.isNull() or scaled.width() != dw or scaled.height() != dh:
+            return None
+        if scaled.bytesPerLine() == dw * 4:
+            return scaled
+        tight = qimage_argb32_tight_bytes(scaled)
+        return tight if len(tight) == dw * dh * 4 else None
+
+    def _invalidate_overlapping_tiles(
+        self, crc_map: Dict[Tuple[int, int], int], sx: int, sy: int, sw: int, sh: int
+    ) -> None:
+        sx1 = sx + sw
+        sy1 = sy + sh
+        for key in list(crc_map.keys()):
+            tx, ty = key
+            if tx < sx1 and tx + TILE_SIZE_PX > sx and ty < sy1 and ty + TILE_SIZE_PX > sy:
+                crc_map.pop(key, None)
 
     def _enqueue_doc_job(self, doc_id: str, force: bool) -> None:
         doc = self._find_doc(doc_id)
@@ -279,6 +349,7 @@ class KritaSyncManager(QObject):
             thumb = doc.thumbnail(tw, th)
             if thumb is not None and not thumb.isNull():
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                self._record_sync_cost(elapsed_ms)
                 self.syncRequested.emit(doc_id, thumb.copy(), elapsed_ms)
             return
 
@@ -288,11 +359,11 @@ class KritaSyncManager(QObject):
 
         dims_changed = self._initialized_tex_dims.get(doc_id) != (tex_w, tex_h)
         if dims_changed:
-            self._strip_crcs[doc_id] = {}
+            self._tile_crcs[doc_id] = {}
 
         self._pending_jobs = [j for j in self._pending_jobs if j.doc_id != doc_id]
         self._pending_jobs.append(
-            _StripJob(
+            _TileJob(
                 doc_id=doc_id,
                 force=force or dims_changed,
                 doc_w=w,
@@ -300,7 +371,7 @@ class KritaSyncManager(QObject):
                 div=div,
                 tex_w=tex_w,
                 tex_h=tex_h,
-                strips=compute_strip_ranges(h, STRIP_HEIGHT_PX),
+                tiles=compute_tile_grid(w, h, TILE_SIZE_PX),
                 cursor=0,
                 changed_count=0,
                 start_time=time.perf_counter(),
@@ -309,7 +380,11 @@ class KritaSyncManager(QObject):
         if not self._strip_timer.isActive():
             self._strip_timer.start()
 
-    def _try_sync_brush_rects(self, doc_id: str, stroke: _PendingStroke) -> bool:
+    def _try_sync_brush_rects(
+        self, doc_id: str, chunks: List[Tuple[float, float, float, float]]
+    ) -> bool:
+        if not chunks:
+            return False
         t0 = time.perf_counter()
         win = Krita.instance().activeWindow()
         view = win.activeView() if win is not None else None
@@ -341,54 +416,58 @@ class KritaSyncManager(QObject):
             return False
         flake_to_img = view.flakeToImageTransform()
 
-        corners = (
-            (stroke.min_x, stroke.min_y),
-            (stroke.max_x, stroke.min_y),
-            (stroke.max_x, stroke.max_y),
-            (stroke.min_x, stroke.max_y),
-        )
-        xs: List[float] = []
-        ys: List[float] = []
-        for cx, cy in corners:
-            pt = flake_to_img.map(inv.map(QPointF(cx, cy)))
-            xs.append(float(pt.x()))
-            ys.append(float(pt.y()))
-
         try:
             brush_sz = float(view.brushSize())
         except Exception:
             brush_sz = 32.0
         pad = int(max(brush_sz, 16.0) * 0.85) + 48
 
-        ix0 = int(min(xs)) - pad
-        iy0 = int(min(ys)) - pad
-        ix1 = int(max(xs)) + pad + 1
-        iy1 = int(max(ys)) + pad + 1
-
-        clamped_x0 = max(0, ix0)
-        clamped_y0 = max(0, iy0)
-        clamped_x1 = min(doc_w, ix1)
-        clamped_y1 = min(doc_h, iy1)
-        if clamped_x1 <= clamped_x0 or clamped_y1 <= clamped_y0:
-            return False
-
-        rw = clamped_x1 - clamped_x0
-        rh = clamped_y1 - clamped_y0
-        if rw * rh > int(0.55 * doc_w * doc_h):
-            return False
-
         mirror_x = _is_krita_action_checked("hmirror_action")
         mirror_y = _is_krita_action_checked("vmirror_action")
-        rects = expand_mirrored_rects(
-            (clamped_x0, clamped_y0, rw, rh), doc_w, doc_h, mirror_x, mirror_y
-        )
+
+        raw_rects: List[Tuple[int, int, int, int]] = []
+        for min_x, min_y, max_x, max_y in chunks:
+            corners = (
+                (min_x, min_y),
+                (max_x, min_y),
+                (max_x, max_y),
+                (min_x, max_y),
+            )
+            xs: List[float] = []
+            ys: List[float] = []
+            for cx, cy in corners:
+                pt = flake_to_img.map(inv.map(QPointF(cx, cy)))
+                xs.append(float(pt.x()))
+                ys.append(float(pt.y()))
+
+            cx0 = max(0, int(min(xs)) - pad)
+            cy0 = max(0, int(min(ys)) - pad)
+            cx1 = min(doc_w, int(max(xs)) + pad + 1)
+            cy1 = min(doc_h, int(max(ys)) + pad + 1)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+
+            base_rect = (cx0, cy0, cx1 - cx0, cy1 - cy0)
+            raw_rects.extend(
+                expand_mirrored_rects(base_rect, doc_w, doc_h, mirror_x, mirror_y)
+            )
+
+        if not raw_rects:
+            return False
+
+        rects = merge_overlapping_rects(raw_rects, gap=16)
         if not rects:
             return False
 
+        total_area = sum(rw * rh for _rx, _ry, rw, rh in rects)
+        if total_area > int(0.55 * doc_w * doc_h):
+            return False
+
         root_node = doc.rootNode()
-        crc_map = self._strip_crcs.setdefault(doc_id, {})
+        crc_map = self._tile_crcs.setdefault(doc_id, {})
+        batch: List[Tuple[int, int, int, int, object]] = []
+        keep_alive: List[object] = []
         last_dw, last_dh = 0, 0
-        uploaded_count = 0
 
         for rx, ry, r_w, r_h in rects:
             aligned = align_rect_to_divisor(rx, ry, r_w, r_h, doc_w, doc_h, div)
@@ -396,33 +475,30 @@ class KritaSyncManager(QObject):
                 continue
             sx, sy, sw, sh, dx, dy, dw, dh = aligned
             raw_ba = root_node.projectionPixelData(sx, sy, sw, sh)
-            if len(raw_ba) != sw * sh * 4:
-                continue
-            upload_bytes = self._downscale_raw_bgra(raw_ba, sw, sh, dw, dh, div)
-            del raw_ba
-            if len(upload_bytes) != dw * dh * 4:
+            payload = self._prepare_pixel_payload(raw_ba, sw, sh, dw, dh, div)
+            if payload is None:
+                del raw_ba
                 continue
 
-            # Invalidate overlapping strip CRCs so a subsequent Ctrl+Z strip scan detects changes.
-            for strip_y in list(crc_map.keys()):
-                if strip_y < sy + sh and strip_y + STRIP_HEIGHT_PX > sy:
-                    crc_map.pop(strip_y, None)
-
-            self.rectUpdated.emit(
-                doc_id, tex_w, tex_h, dx, dy, dw, dh, upload_bytes, True
-            )
+            self._invalidate_overlapping_tiles(crc_map, sx, sy, sw, sh)
+            batch.append((dx, dy, dw, dh, payload))
+            keep_alive.append(raw_ba)
             last_dw, last_dh = dw, dh
-            uploaded_count += 1
 
-        if uploaded_count == 0:
+        if not batch:
             return False
+
+        self.rectsBatchUpdated.emit(doc_id, tex_w, tex_h, batch, True)
+        del batch
+        del keep_alive
 
         node_info = _active_node_key_and_bounds(doc)
         if node_info is not None:
             self._last_node_bounds[doc_id] = (node_info[0], node_info[1])
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        suffix = f" x{uploaded_count}" if uploaded_count > 1 else ""
+        self._record_sync_cost(elapsed_ms)
+        suffix = f" x{len(rects)}" if len(rects) > 1 else ""
         self.syncFinished.emit(
             doc_id, tex_w, tex_h, f"brush {last_dw}x{last_dh}{suffix}", elapsed_ms
         )
@@ -477,25 +553,29 @@ class KritaSyncManager(QObject):
 
         sx, sy, sw, sh, dx, dy, dw, dh = aligned
         raw_ba = doc.rootNode().projectionPixelData(sx, sy, sw, sh)
-        if len(raw_ba) != sw * sh * 4:
+        payload = self._prepare_pixel_payload(raw_ba, sw, sh, dw, dh, div)
+        if payload is None:
             del raw_ba
             return False
-        upload_bytes = self._downscale_raw_bgra(raw_ba, sw, sh, dw, dh, div)
+
+        crc_map = self._tile_crcs.setdefault(doc_id, {})
+        self._invalidate_overlapping_tiles(crc_map, sx, sy, sw, sh)
+
+        self.rectsBatchUpdated.emit(doc_id, tex_w, tex_h, [(dx, dy, dw, dh, payload)], True)
+        del payload
         del raw_ba
-        if len(upload_bytes) != dw * dh * 4:
-            return False
 
-        crc_map = self._strip_crcs.setdefault(doc_id, {})
-        for strip_y in list(crc_map.keys()):
-            if strip_y < sy + sh and strip_y + STRIP_HEIGHT_PX > sy:
-                crc_map.pop(strip_y, None)
-
-        self.rectUpdated.emit(doc_id, tex_w, tex_h, dx, dy, dw, dh, upload_bytes, True)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        self._record_sync_cost(elapsed_ms)
         self.syncFinished.emit(doc_id, tex_w, tex_h, f"layer {dw}x{dh}", elapsed_ms)
         return True
 
     def _on_strip_tick(self) -> None:
+        if not self._is_viewport_visible():
+            self._dirty_while_hidden = True
+            self._strip_timer.stop()
+            return
+
         if QApplication.mouseButtons() != NO_BUTTON:
             self._strip_timer.stop()
             return
@@ -513,66 +593,67 @@ class KritaSyncManager(QObject):
             return
 
         root_node = doc.rootNode()
-        crc_map = self._strip_crcs.setdefault(job.doc_id, {})
+        crc_map = self._tile_crcs.setdefault(job.doc_id, {})
+        batch: List[Tuple[int, int, int, int, object]] = []
+        keep_alive: List[object] = []
         skips = 0
 
-        while job.cursor < len(job.strips):
-            y, strip_h = job.strips[job.cursor]
-            raw_ba = root_node.projectionPixelData(0, y, job.doc_w, strip_h)
-            if len(raw_ba) != job.doc_w * strip_h * 4:
+        while job.cursor < len(job.tiles):
+            tx, ty, tw, th = job.tiles[job.cursor]
+            raw_ba = root_node.projectionPixelData(tx, ty, tw, th)
+            if len(raw_ba) != tw * th * 4:
                 del raw_ba
                 job.cursor += 1
                 continue
 
             crc = fast_strip_crc(raw_ba)
-            prev_crc = crc_map.get(y)
+            tile_key = (tx, ty)
+            prev_crc = crc_map.get(tile_key)
             if not job.force and prev_crc == crc:
                 del raw_ba
                 job.cursor += 1
                 skips += 1
-                if skips >= MAX_SKIPPED_STRIPS_PER_TICK:
-                    return
+                if skips >= MAX_SKIPPED_TILES_PER_TICK:
+                    break
                 continue
 
             if job.div > 1:
-                aligned = align_rect_to_divisor(
-                    0, y, job.doc_w, strip_h, job.doc_w, job.doc_h, job.div
-                )
+                aligned = align_rect_to_divisor(tx, ty, tw, th, job.doc_w, job.doc_h, job.div)
                 if aligned is None:
                     del raw_ba
                     job.cursor += 1
                     continue
                 sx, sy, sw, sh, dx, dy, dw, dh = aligned
-                if sx != 0 or sy != y or sw != job.doc_w or sh != strip_h:
+                if sx != tx or sy != ty or sw != tw or sh != th:
                     raw_ba = root_node.projectionPixelData(sx, sy, sw, sh)
-                upload_bytes = self._downscale_raw_bgra(raw_ba, sw, sh, dw, dh, job.div)
+                payload = self._prepare_pixel_payload(raw_ba, sw, sh, dw, dh, job.div)
             else:
-                dx, dy, dw, dh = 0, y, job.doc_w, strip_h
-                upload_bytes = bytes(raw_ba)
-            del raw_ba
+                dx, dy, dw, dh = tx, ty, tw, th
+                payload = raw_ba if len(raw_ba) == dw * dh * 4 else None
 
-            if len(upload_bytes) != dw * dh * 4:
+            if payload is None:
+                del raw_ba
                 job.cursor += 1
                 continue
 
-            crc_map[y] = crc
+            crc_map[tile_key] = crc
             job.changed_count += 1
             job.cursor += 1
-            self.rectUpdated.emit(
-                job.doc_id,
-                job.tex_w,
-                job.tex_h,
-                dx,
-                dy,
-                dw,
-                dh,
-                upload_bytes,
-                True,
-            )
-            if job.cursor < len(job.strips):
-                return
+            batch.append((dx, dy, dw, dh, payload))
+            keep_alive.append(raw_ba)
+            if len(batch) >= MAX_UPLOADED_TILES_PER_TICK:
+                break
+
+        if batch:
+            self.rectsBatchUpdated.emit(job.doc_id, job.tex_w, job.tex_h, batch, True)
+            del batch
+            del keep_alive
+
+        if job.cursor < len(job.tiles):
+            return
 
         elapsed_ms = int((time.perf_counter() - job.start_time) * 1000)
+        self._record_sync_cost(elapsed_ms)
         self._initialized_tex_dims[job.doc_id] = (job.tex_w, job.tex_h)
         node_info = _active_node_key_and_bounds(doc)
         if node_info is not None:
@@ -582,7 +663,7 @@ class KritaSyncManager(QObject):
             job.doc_id,
             job.tex_w,
             job.tex_h,
-            f"{job.changed_count}/{len(job.strips)} strips",
+            f"{job.changed_count}/{len(job.tiles)} tiles",
             elapsed_ms,
         )
         if not self._pending_jobs:
@@ -600,6 +681,7 @@ class KritaSyncManager(QObject):
             EVENT_TABLET_PRESS,
             EVENT_TABLET_MOVE,
             EVENT_TABLET_RELEASE,
+            EVENT_KEY_PRESS,
             EVENT_KEY_RELEASE,
         ):
             return False
@@ -608,99 +690,153 @@ class KritaSyncManager(QObject):
             if obj is self._ignored_widget or self._ignored_widget.isAncestorOf(obj):
                 return False
 
+        if ev_type == EVENT_KEY_PRESS:
+            key = int(event.key()) if hasattr(event, "key") else 0
+            is_repeat = bool(hasattr(event, "isAutoRepeat") and event.isAutoRepeat())
+            mods = event.modifiers() if hasattr(event, "modifiers") else 0
+            if key == KEY_SPACE and not is_repeat:
+                self._space_held = True
+            if not is_repeat and is_mutating_key_event(key, mods):
+                self._pending_key_mutation = True
+            return False
+
+        if ev_type == EVENT_KEY_RELEASE:
+            key = int(event.key()) if hasattr(event, "key") else 0
+            is_repeat = bool(hasattr(event, "isAutoRepeat") and event.isAutoRepeat())
+            mods = event.modifiers() if hasattr(event, "modifiers") else 0
+            if key == KEY_SPACE and not is_repeat:
+                self._space_held = False
+            if is_repeat:
+                return False
+
+            should_sync = self._pending_key_mutation or is_mutating_key_event(key, mods)
+            self._pending_key_mutation = False
+            if not should_sync:
+                return False
+
+            self._pending_stroke_chunks.clear()
+            self._force_strip_scan = True
+            self._debounce_timer.start(self._effective_strip_debounce_ms())
+            return False
+
         if ev_type in (EVENT_MOUSE_PRESS, EVENT_TABLET_PRESS):
             self._debounce_timer.stop()
             self._strip_timer.stop()
-            if _is_canvas_widget(obj) and hasattr(event, "pos"):
-                p = event.pos()
-                px, py = float(p.x()), float(p.y())
+            if _is_canvas_widget(obj):
+                mods = event.modifiers() if hasattr(event, "modifiers") else 0
+                try:
+                    has_nav_mod = self._space_held or bool(mods & CTRL_MODIFIER) or bool(mods & ALT_MODIFIER)
+                except Exception:
+                    has_nav_mod = self._space_held
+                non_left_mouse = ev_type == EVENT_MOUSE_PRESS and hasattr(event, "button") and event.button() != LEFT_BUTTON
+                if non_left_mouse or has_nav_mod:
+                    self._ignore_current_release = True
+                    self._stroke_active = False
+                    self._stroke_on_canvas = False
+                    self._stroke_chunks = []
+                    self._stroke_last_pt = None
+                    return False
+
+                self._ignore_current_release = False
                 self._stroke_active = True
                 self._stroke_on_canvas = True
-                self._stroke_bbox = _PendingStroke(px, py, px, py)
+                self._stroke_chunks = []
+                self._stroke_last_pt = None
+                pt = _event_pos_xy(event)
+                if pt is not None:
+                    append_stroke_point(
+                        self._stroke_chunks, None, pt[0], pt[1], max_chunks=MAX_STROKE_CHUNKS
+                    )
+                    self._stroke_last_pt = pt
             else:
+                self._ignore_current_release = False
                 self._stroke_active = False
                 self._stroke_on_canvas = False
-                self._stroke_bbox = None
+                self._stroke_chunks = []
+                self._stroke_last_pt = None
             return False
 
         if ev_type in (EVENT_MOUSE_MOVE, EVENT_TABLET_MOVE):
-            if self._stroke_active and self._stroke_bbox is not None and _is_canvas_widget(obj):
-                if hasattr(event, "pos"):
-                    p = event.pos()
-                    px, py = float(p.x()), float(p.y())
-                    b = self._stroke_bbox
-                    if px < b.min_x:
-                        b.min_x = px
-                    if py < b.min_y:
-                        b.min_y = py
-                    if px > b.max_x:
-                        b.max_x = px
-                    if py > b.max_y:
-                        b.max_y = py
-            return False
-
-        if ev_type in (EVENT_MOUSE_RELEASE, EVENT_TABLET_RELEASE):
-            if self._stroke_on_canvas and self._stroke_bbox is not None:
-                if hasattr(event, "pos"):
-                    p = event.pos()
-                    px, py = float(p.x()), float(p.y())
-                    b = self._stroke_bbox
-                    if px < b.min_x:
-                        b.min_x = px
-                    if py < b.min_y:
-                        b.min_y = py
-                    if px > b.max_x:
-                        b.max_x = px
-                    if py > b.max_y:
-                        b.max_y = py
-                if self._pending_stroke is not None and not self._force_strip_scan:
-                    # Merge consecutive rapid brush strokes within the debounce window.
-                    prev = self._pending_stroke
-                    cur = self._stroke_bbox
-                    self._pending_stroke = _PendingStroke(
-                        min(prev.min_x, cur.min_x),
-                        min(prev.min_y, cur.min_y),
-                        max(prev.max_x, cur.max_x),
-                        max(prev.max_y, cur.max_y),
+            if self._stroke_active and _is_canvas_widget(obj):
+                pt = _event_pos_xy(event)
+                if pt is not None:
+                    append_stroke_point(
+                        self._stroke_chunks,
+                        self._stroke_last_pt,
+                        pt[0],
+                        pt[1],
+                        max_chunks=MAX_STROKE_CHUNKS,
                     )
-                else:
-                    self._pending_stroke = self._stroke_bbox
-                self._stroke_active = False
-                self._stroke_on_canvas = False
-                self._stroke_bbox = None
-                self._debounce_timer.start(self._brush_debounce_ms)
-            else:
-                self._stroke_active = False
-                self._stroke_on_canvas = False
-                self._stroke_bbox = None
-                self._pending_stroke = None
-                self._force_strip_scan = True
-                self._debounce_timer.start(self._strip_debounce_ms)
+                    self._stroke_last_pt = pt
             return False
 
-        # Key release (e.g. Ctrl+Z Undo, Del, Fill)
-        self._pending_stroke = None
-        self._force_strip_scan = True
-        self._debounce_timer.start(self._strip_debounce_ms)
+        # Mouse / Tablet Release
+        if self._ignore_current_release:
+            self._ignore_current_release = False
+            self._stroke_active = False
+            self._stroke_on_canvas = False
+            self._stroke_chunks = []
+            self._stroke_last_pt = None
+            return False
+
+        if self._stroke_on_canvas and self._stroke_chunks:
+            pt = _event_pos_xy(event)
+            if pt is not None:
+                append_stroke_point(
+                    self._stroke_chunks,
+                    self._stroke_last_pt,
+                    pt[0],
+                    pt[1],
+                    max_chunks=MAX_STROKE_CHUNKS,
+                )
+            if self._pending_stroke_chunks and not self._force_strip_scan:
+                self._pending_stroke_chunks.extend(self._stroke_chunks)
+                if len(self._pending_stroke_chunks) > MAX_STROKE_CHUNKS * 2:
+                    # Coalesce rapid strokes if too many queued segments accumulate.
+                    xs0 = [c[0] for c in self._pending_stroke_chunks]
+                    ys0 = [c[1] for c in self._pending_stroke_chunks]
+                    xs1 = [c[2] for c in self._pending_stroke_chunks]
+                    ys1 = [c[3] for c in self._pending_stroke_chunks]
+                    self._pending_stroke_chunks = [
+                        (min(xs0), min(ys0), max(xs1), max(ys1))
+                    ]
+            else:
+                self._pending_stroke_chunks = list(self._stroke_chunks)
+            self._stroke_active = False
+            self._stroke_on_canvas = False
+            self._stroke_chunks = []
+            self._stroke_last_pt = None
+            self._debounce_timer.start(self._effective_brush_debounce_ms())
+        else:
+            self._stroke_active = False
+            self._stroke_on_canvas = False
+            self._stroke_chunks = []
+            self._stroke_last_pt = None
+            self._pending_stroke_chunks.clear()
+            self._force_strip_scan = True
+            self._debounce_timer.start(self._effective_strip_debounce_ms())
         return False
 
     def _on_debounce_fire(self) -> None:
         if not self._auto_sync or not self._watched_doc_ids:
             return
+        if not self._is_viewport_visible():
+            self._dirty_while_hidden = True
+            return
         if QApplication.mouseButtons() != NO_BUTTON:
             return
 
-        stroke = self._pending_stroke
+        chunks = self._pending_stroke_chunks
         force_strips = self._force_strip_scan
-        self._pending_stroke = None
+        self._pending_stroke_chunks = []
         self._force_strip_scan = False
 
         active = Krita.instance().activeDocument()
         if active is not None:
             active_id = document_stable_id(active)
             if active_id in self._watched_doc_ids:
-                if stroke is not None and not force_strips:
-                    if self._try_sync_brush_rects(active_id, stroke):
+                if chunks and not force_strips:
+                    if self._try_sync_brush_rects(active_id, chunks):
                         return
                 if force_strips and self._try_sync_active_node_bounds(active_id):
                     return

@@ -38,6 +38,7 @@ from .gl_backend import (
     GL_UNSIGNED_SHORT,
     GLDrawBackend,
     create_gl_backend,
+    resolve_gl_pixel_data,
 )
 from .mesh_data import (
     SUPPORTED_MODEL_EXTS,
@@ -290,6 +291,7 @@ class ViewportSnapshot:
 class ViewportGLWidget(QOpenGLWidget):
     modelDropped = pyqtSignal(str)
     glError = pyqtSignal(str)
+    visibilityChanged = pyqtSignal(bool)
 
     def __init__(self, parent=None, msaa_samples: int = 0) -> None:
         super().__init__(parent)
@@ -320,6 +322,8 @@ class ViewportGLWidget(QOpenGLWidget):
         self._pending_snapshot: Optional[ViewportSnapshot] = None
         self._textures: Dict[int, QOpenGLTexture] = {}
         self._raw_textures: Dict[int, _RawTextureGL] = {}
+        self._doc_textures: Dict[str, _RawTextureGL] = {}
+        self._mat_to_doc: Dict[int, str] = {}
         self._pending_images: Dict[int, Optional[QImage]] = {}
         self._material_flags: Dict[int, _MaterialFlags] = {}
 
@@ -468,6 +472,7 @@ class ViewportGLWidget(QOpenGLWidget):
         self.update()
 
     def set_material_image(self, mat_id: int, image: Optional[QImage]) -> None:
+        self._mat_to_doc.pop(mat_id, None)
         if not self._gl_ready:
             self._pending_images[mat_id] = image.copy() if image is not None else None
             return
@@ -479,6 +484,127 @@ class ViewportGLWidget(QOpenGLWidget):
         finally:
             self.doneCurrent()
         self.update()
+
+    def has_doc_texture(self, doc_id: str) -> bool:
+        return doc_id in self._doc_textures
+
+    def bind_material_to_doc(self, mat_id: int, doc_id: Optional[str]) -> None:
+        if doc_id:
+            self._mat_to_doc[mat_id] = doc_id
+            self._pending_images.pop(mat_id, None)
+            if self._gl_ready:
+                self.makeCurrent()
+                try:
+                    old_qtex = self._textures.pop(mat_id, None)
+                    if old_qtex is not None:
+                        old_qtex.destroy()
+                    self._delete_raw_texture_gl(mat_id)
+                finally:
+                    self.doneCurrent()
+        else:
+            self._mat_to_doc.pop(mat_id, None)
+        self.update()
+
+    def prune_unused_doc_textures(self, active_doc_ids: Set[str]) -> None:
+        stale = [k for k in self._doc_textures.keys() if k not in active_doc_ids]
+        if not stale:
+            return
+        if not self._gl_ready or self._gl is None:
+            for k in stale:
+                self._doc_textures.pop(k, None)
+            return
+        self.makeCurrent()
+        try:
+            ids: List[int] = []
+            for k in stale:
+                tex = self._doc_textures.pop(k, None)
+                if tex is not None:
+                    ids.append(tex.tex_id)
+            if ids:
+                arr = (ctypes.c_uint * len(ids))(*ids)
+                self._gl.glDeleteTextures(len(ids), arr)
+        finally:
+            self.doneCurrent()
+
+    def update_doc_rects_batch(
+        self,
+        doc_id: str,
+        tex_w: int,
+        tex_h: int,
+        rects: List[Tuple[int, int, int, int, object]],
+        is_bgra: bool = True,
+        redraw: bool = False,
+    ) -> None:
+        if (
+            not self._gl_ready
+            or self._gl is None
+            or tex_w <= 0
+            or tex_h <= 0
+            or not rects
+        ):
+            return
+        gl = self._gl
+        self.makeCurrent()
+        try:
+            raw_tex = self._doc_textures.get(doc_id)
+            if raw_tex is None or raw_tex.width != tex_w or raw_tex.height != tex_h:
+                if raw_tex is not None:
+                    arr = (ctypes.c_uint * 1)(raw_tex.tex_id)
+                    gl.glDeleteTextures(1, arr)
+                tid = ctypes.c_uint(0)
+                gl.glGenTextures(1, ctypes.byref(tid))
+                tex_id = int(tid.value)
+                gl.glBindTexture(GL_TEXTURE_2D, tex_id)
+                gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+                is_pot = (tex_w & (tex_w - 1)) == 0 and (tex_h & (tex_h - 1)) == 0
+                wrap = GL_REPEAT if is_pot else GL_CLAMP_TO_EDGE
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap)
+                gl.glTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA,
+                    tex_w,
+                    tex_h,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    None,
+                )
+                raw_tex = _RawTextureGL(
+                    tex_id=tex_id, width=tex_w, height=tex_h, is_bgra=is_bgra
+                )
+                self._doc_textures[doc_id] = raw_tex
+            else:
+                raw_tex.is_bgra = is_bgra
+                gl.glBindTexture(GL_TEXTURE_2D, raw_tex.tex_id)
+                gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+
+            for x, y, w, h, pixel_obj in rects:
+                gl_ptr, _keep_alive = resolve_gl_pixel_data(pixel_obj, w, h)
+                if gl_ptr is None:
+                    continue
+                gl.glTexSubImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    x,
+                    y,
+                    w,
+                    h,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    gl_ptr,
+                )
+
+            gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+            gl.glBindTexture(GL_TEXTURE_2D, 0)
+        finally:
+            self.doneCurrent()
+
+        if redraw:
+            self.update()
 
     def update_material_rect(
         self,
@@ -812,7 +938,12 @@ class ViewportGLWidget(QOpenGLWidget):
                     gl.glEnable(GL_CULL_FACE)
                     gl.glCullFace(GL_BACK)
 
-                raw_tex = self._raw_textures.get(ch.material_id)
+                doc_id = self._mat_to_doc.get(ch.material_id)
+                raw_tex = (
+                    self._doc_textures.get(doc_id)
+                    if doc_id is not None
+                    else self._raw_textures.get(ch.material_id)
+                )
                 if raw_tex is not None:
                     if gl.glActiveTexture is not None:
                         gl.glActiveTexture(GL_TEXTURE0)
@@ -1125,11 +1256,16 @@ class ViewportGLWidget(QOpenGLWidget):
         for tex in self._textures.values():
             tex.destroy()
         self._textures.clear()
-        if self._raw_textures and self._gl is not None:
-            ids = [t.tex_id for t in self._raw_textures.values()]
-            arr = (ctypes.c_uint * len(ids))(*ids)
-            self._gl.glDeleteTextures(len(ids), arr)
+        if (self._raw_textures or self._doc_textures) and self._gl is not None:
+            ids = [t.tex_id for t in self._raw_textures.values()] + [
+                t.tex_id for t in self._doc_textures.values()
+            ]
+            if ids:
+                arr = (ctypes.c_uint * len(ids))(*ids)
+                self._gl.glDeleteTextures(len(ids), arr)
         self._raw_textures.clear()
+        self._doc_textures.clear()
+        self._mat_to_doc.clear()
         for obj in self._objects:
             for ch in obj.chunks:
                 ch.vbo.destroy()
@@ -1225,6 +1361,14 @@ class ViewportGLWidget(QOpenGLWidget):
             event.accept()
             return
         event.ignore()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.visibilityChanged.emit(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.visibilityChanged.emit(False)
 
     def dragEnterEvent(self, event) -> None:
         mime = event.mimeData()

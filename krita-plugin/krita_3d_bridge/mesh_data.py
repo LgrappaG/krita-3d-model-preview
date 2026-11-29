@@ -402,6 +402,101 @@ def expand_mirrored_rects(
     return out
 
 
+def compute_tile_grid(
+    width: int, height: int, tile_size: int = 512
+) -> List[Tuple[int, int, int, int]]:
+    """Compute row-major (tx, ty, tw, th) tiles covering a texture rectangle."""
+    if width <= 0 or height <= 0:
+        return []
+    step = max(64, int(tile_size))
+    tiles: List[Tuple[int, int, int, int]] = []
+    for y in range(0, height, step):
+        th = min(step, height - y)
+        for x in range(0, width, step):
+            tw = min(step, width - x)
+            tiles.append((x, y, tw, th))
+    return tiles
+
+
+def append_stroke_point(
+    chunks: List[Tuple[float, float, float, float]],
+    prev_pt: Optional[Tuple[float, float]],
+    x: float,
+    y: float,
+    max_span: float = 256.0,
+    max_chunks: int = 6,
+) -> None:
+    """Append a stroke point into bounded canvas-space chunks so diagonal strokes stay tight."""
+    if not chunks:
+        chunks.append((x, y, x, y))
+        return
+
+    x0, y0, x1, y1 = chunks[-1]
+    nx0 = min(x0, x)
+    ny0 = min(y0, y)
+    nx1 = max(x1, x)
+    ny1 = max(y1, y)
+    if max(nx1 - nx0, ny1 - ny0) <= max_span or len(chunks) >= max_chunks:
+        chunks[-1] = (nx0, ny0, nx1, ny1)
+        return
+
+    if prev_pt is not None:
+        px, py = prev_pt
+        chunks.append((min(px, x), min(py, y), max(px, x), max(py, y)))
+    else:
+        chunks.append((x, y, x, y))
+
+
+def merge_overlapping_rects(
+    rects: List[Tuple[int, int, int, int]], gap: int = 16
+) -> List[Tuple[int, int, int, int]]:
+    """Merge overlapping or near-adjacent (x, y, w, h) rects to avoid duplicate uploads."""
+    boxes: List[List[int]] = [
+        [rx, ry, rx + rw, ry + rh]
+        for rx, ry, rw, rh in rects
+        if rw > 0 and rh > 0
+    ]
+    if len(boxes) <= 1:
+        return [(b[0], b[1], b[2] - b[0], b[3] - b[1]) for b in boxes]
+
+    changed = True
+    while changed:
+        changed = False
+        merged: List[List[int]] = []
+        for cur in boxes:
+            did_merge = False
+            for idx, m in enumerate(merged):
+                if (
+                    cur[0] <= m[2] + gap
+                    and cur[2] + gap >= m[0]
+                    and cur[1] <= m[3] + gap
+                    and cur[3] + gap >= m[1]
+                ):
+                    merged[idx] = [
+                        min(m[0], cur[0]),
+                        min(m[1], cur[1]),
+                        max(m[2], cur[2]),
+                        max(m[3], cur[3]),
+                    ]
+                    did_merge = True
+                    changed = True
+                    break
+            if not did_merge:
+                merged.append(cur)
+        boxes = merged
+
+    return [(b[0], b[1], b[2] - b[0], b[3] - b[1]) for b in boxes]
+
+
+def compute_adaptive_debounce_ms(base_ms: int, ema_ms: float) -> int:
+    """Scale debounce delay slightly upward when recent sync latency exceeds 20 ms."""
+    base = max(40, int(base_ms))
+    if ema_ms <= 20.0:
+        return base
+    extra = min(220, int((ema_ms - 20.0) * 1.5))
+    return min(max(base, 350), base + extra)
+
+
 def build_wireframe_indices_u16(tri_index_bytes: bytes) -> bytes:
     """Convert u16 triangle indices into deduplicated u16 GL_LINES edge indices."""
     tri_count = len(tri_index_bytes) // 6

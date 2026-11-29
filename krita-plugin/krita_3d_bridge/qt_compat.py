@@ -41,13 +41,12 @@ try:
     IMAGE_FORMAT_ARGB32 = QImage.Format.Format_ARGB32
     NO_BUTTON = Qt.MouseButton.NoButton
     LEFT_BUTTON = Qt.MouseButton.LeftButton
-    NO_FOCUS = Qt.FocusPolicy.NoFocus
-    EVENT_TABLET_PRESS = QEvent.Type.TabletPress
-    EVENT_TABLET_MOVE = QEvent.Type.TabletMove
-    EVENT_TABLET_RELEASE = QEvent.Type.TabletRelease
     MIDDLE_BUTTON = Qt.MouseButton.MiddleButton
     RIGHT_BUTTON = Qt.MouseButton.RightButton
+    NO_FOCUS = Qt.FocusPolicy.NoFocus
     SHIFT_MODIFIER = Qt.KeyboardModifier.ShiftModifier
+    CTRL_MODIFIER = Qt.KeyboardModifier.ControlModifier
+    ALT_MODIFIER = Qt.KeyboardModifier.AltModifier
     VERTICAL_ORIENTATION = Qt.Orientation.Vertical
     HORIZONTAL_ORIENTATION = Qt.Orientation.Horizontal
     EVENT_MOUSE_PRESS = QEvent.Type.MouseButtonPress
@@ -56,7 +55,23 @@ try:
     EVENT_TABLET_PRESS = QEvent.Type.TabletPress
     EVENT_TABLET_MOVE = QEvent.Type.TabletMove
     EVENT_TABLET_RELEASE = QEvent.Type.TabletRelease
+    EVENT_KEY_PRESS = QEvent.Type.KeyPress
     EVENT_KEY_RELEASE = QEvent.Type.KeyRelease
+    KEY_SPACE = int(Qt.Key.Key_Space)
+    KEY_DELETE = int(Qt.Key.Key_Delete)
+    KEY_BACKSPACE = int(Qt.Key.Key_Backspace)
+    KEY_RETURN = int(Qt.Key.Key_Return)
+    KEY_ENTER = int(Qt.Key.Key_Enter)
+    KEY_Z = int(Qt.Key.Key_Z)
+    KEY_Y = int(Qt.Key.Key_Y)
+    KEY_X = int(Qt.Key.Key_X)
+    KEY_V = int(Qt.Key.Key_V)
+    KEY_E = int(Qt.Key.Key_E)
+    KEY_M = int(Qt.Key.Key_M)
+    KEY_L = int(Qt.Key.Key_L)
+    KEY_U = int(Qt.Key.Key_U)
+    KEY_I = int(Qt.Key.Key_I)
+    KEY_T = int(Qt.Key.Key_T)
     IGNORE_ASPECT_RATIO = Qt.AspectRatioMode.IgnoreAspectRatio
     FAST_TRANSFORMATION = Qt.TransformationMode.FastTransformation
     GL_VERTEX_SHADER = QOpenGLShader.ShaderTypeBit.Vertex
@@ -109,13 +124,12 @@ except ImportError:
     IMAGE_FORMAT_ARGB32 = QImage.Format_ARGB32
     NO_BUTTON = Qt.NoButton
     LEFT_BUTTON = Qt.LeftButton
-    NO_FOCUS = Qt.NoFocus
-    EVENT_TABLET_PRESS = QEvent.TabletPress
-    EVENT_TABLET_MOVE = QEvent.TabletMove
-    EVENT_TABLET_RELEASE = QEvent.TabletRelease
     MIDDLE_BUTTON = Qt.MiddleButton
     RIGHT_BUTTON = Qt.RightButton
+    NO_FOCUS = Qt.NoFocus
     SHIFT_MODIFIER = Qt.ShiftModifier
+    CTRL_MODIFIER = Qt.ControlModifier
+    ALT_MODIFIER = Qt.AltModifier
     VERTICAL_ORIENTATION = Qt.Vertical
     HORIZONTAL_ORIENTATION = Qt.Horizontal
     EVENT_MOUSE_PRESS = QEvent.MouseButtonPress
@@ -124,7 +138,23 @@ except ImportError:
     EVENT_TABLET_PRESS = QEvent.TabletPress
     EVENT_TABLET_MOVE = QEvent.TabletMove
     EVENT_TABLET_RELEASE = QEvent.TabletRelease
+    EVENT_KEY_PRESS = QEvent.KeyPress
     EVENT_KEY_RELEASE = QEvent.KeyRelease
+    KEY_SPACE = int(Qt.Key_Space)
+    KEY_DELETE = int(Qt.Key_Delete)
+    KEY_BACKSPACE = int(Qt.Key_Backspace)
+    KEY_RETURN = int(Qt.Key_Return)
+    KEY_ENTER = int(Qt.Key_Enter)
+    KEY_Z = int(Qt.Key_Z)
+    KEY_Y = int(Qt.Key_Y)
+    KEY_X = int(Qt.Key_X)
+    KEY_V = int(Qt.Key_V)
+    KEY_E = int(Qt.Key_E)
+    KEY_M = int(Qt.Key_M)
+    KEY_L = int(Qt.Key_L)
+    KEY_U = int(Qt.Key_U)
+    KEY_I = int(Qt.Key_I)
+    KEY_T = int(Qt.Key_T)
     IGNORE_ASPECT_RATIO = Qt.IgnoreAspectRatio
     FAST_TRANSFORMATION = Qt.FastTransformation
     GL_VERTEX_SHADER = QOpenGLShader.Vertex
@@ -165,3 +195,31 @@ def qimage_argb32_tight_bytes(image: QImage) -> bytes:
 
     mv = memoryview(raw_bytes)
     return b"".join(bytes(mv[y * stride : y * stride + row_bytes]) for y in range(h))
+
+
+_STANDALONE_MUTATING_KEYS = (KEY_DELETE, KEY_BACKSPACE, KEY_RETURN, KEY_ENTER)
+_CTRL_MUTATING_KEYS = (
+    KEY_Z,
+    KEY_Y,
+    KEY_X,
+    KEY_V,
+    KEY_E,
+    KEY_M,
+    KEY_L,
+    KEY_U,
+    KEY_I,
+    KEY_T,
+    KEY_BACKSPACE,
+    KEY_DELETE,
+)
+
+
+def is_mutating_key_event(key: int, mods: object) -> bool:
+    """Return True only for keys/shortcuts that can alter Krita canvas pixels."""
+    if key in _STANDALONE_MUTATING_KEYS:
+        return True
+    try:
+        has_ctrl = bool(mods & CTRL_MODIFIER)  # type: ignore[operator]
+    except Exception:
+        has_ctrl = False
+    return has_ctrl and key in _CTRL_MUTATING_KEYS

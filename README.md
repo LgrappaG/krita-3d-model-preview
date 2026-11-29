@@ -4,7 +4,7 @@ Native **in-Krita 3D viewport dock** (`PyQt5 QOpenGLWidget` + Rust `ufbx`/`gltf`
 
 ## Features
 - **Runs directly inside Krita** (`Settings → Dockers → 3D Model Preview`) — no external companion app needed.
-- **True Brush Dirty-Rect + Layer-Bounds & Zero-Copy Strip Sync:** Tracks canvas stroke bounds via Krita's coordinate transforms and updates **only the painted pixels** (+ automatic `Mirror X`/`Mirror Y` symmetry rects) via `glTexSubImage2D` with GPU BGRA swizzling (~1–4 ms). Small Undo (`Ctrl+Z`) and layer edits sync only the active layer's changed bounding box; larger edits fall back to zero-copy time-sliced dirty strips.
+- **True Brush Dirty-Rect + 2D Tile & Zero-Copy Sync:** Splits long diagonal strokes into bounded chunks, merges overlapping/mirrored rects, skips navigation (`Space`/`Ctrl`/`Alt`/right-click) and non-mutating keys, shares a single GL texture per Krita document via zero-copy `glTexSubImage2D` uploads, pauses while hidden, adapts debounce latency on slow frames, and uses layer-bounds union or `512×512` 2D tile fallbacks for Undo (`Ctrl+Z`) and layer edits.
 - **Responsive Viewport & Async Loading:** Loads large `.fbx`/`.glb`/`.obj` models on a background thread (`QThread`), uploads only changed vertex ranges during blendshape scrubbing, and dynamically scales orbit drag resolution (`0.75×` while dragging in `Native`/`1080p`, snapping back crisp on release).
 - **Multi-format mesh support:** `.fbx`, `.glb`, `.gltf`, and `.obj` parsed via a fast Rust helper (`ufbx`, `gltf`, `tobj`) with vertex welding and precomputed wireframe edge buffers.
 - **Object Outliner (`Objects` tab):** Search/filter objects in multi-mesh models, toggle visibility, **Solo**, **Remove (`×`)**, **Show All**, or **Restore**.

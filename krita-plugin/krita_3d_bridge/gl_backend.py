@@ -4,7 +4,7 @@
 import ctypes
 import os
 import sys
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 GL_COLOR_BUFFER_BIT = 0x00004000
 GL_DEPTH_BUFFER_BIT = 0x00000100
@@ -160,3 +160,75 @@ def create_gl_backend(is_gles: bool) -> GLDrawBackend:
         return GLDrawBackend(angle_fallback, is_gles=True)
 
     raise RuntimeError("Could not load OpenGL or ANGLE libGLESv2 shared library")
+
+
+def resolve_gl_pixel_data(
+    pixel_obj: object, width: int, height: int
+) -> Tuple[Optional[object], Optional[object]]:
+    """Return (ctypes-compatible glTexSubImage2D data arg, keep-alive ref) with zero-copy where possible."""
+    expected = width * height * 4
+    if expected <= 0 or pixel_obj is None:
+        return (None, None)
+
+    if isinstance(pixel_obj, bytes):
+        if len(pixel_obj) != expected:
+            return (None, None)
+        return (pixel_obj, pixel_obj)
+
+    if isinstance(pixel_obj, bytearray):
+        if len(pixel_obj) != expected:
+            return (None, None)
+        arr = (ctypes.c_ubyte * expected).from_buffer(pixel_obj)
+        return (arr, pixel_obj)
+
+    if hasattr(pixel_obj, "constBits") and hasattr(pixel_obj, "bytesPerLine"):
+        try:
+            if (
+                int(pixel_obj.width()) == width
+                and int(pixel_obj.height()) == height
+                and int(pixel_obj.bytesPerLine()) == width * 4
+            ):
+                addr = int(pixel_obj.constBits())
+                if addr != 0:
+                    return (ctypes.c_void_p(addr), pixel_obj)
+        except Exception:
+            pass
+        try:
+            from .qt_compat import qimage_argb32_tight_bytes
+
+            raw = qimage_argb32_tight_bytes(pixel_obj)  # type: ignore[arg-type]
+            if len(raw) == expected:
+                return (raw, raw)
+        except Exception:
+            pass
+        return (None, None)
+
+    try:
+        if len(pixel_obj) != expected:  # type: ignore[arg-type]
+            return (None, None)
+    except Exception:
+        return (None, None)
+
+    try:
+        arr = (ctypes.c_ubyte * expected).from_buffer(pixel_obj)  # type: ignore[arg-type]
+        return (arr, pixel_obj)
+    except TypeError:
+        pass
+
+    try:
+        from .qt_compat import IMAGE_FORMAT_ARGB32, QImage
+
+        wrapped = QImage(pixel_obj, width, height, width * 4, IMAGE_FORMAT_ARGB32)
+        addr = int(wrapped.constBits())
+        if addr != 0:
+            return (ctypes.c_void_p(addr), (pixel_obj, wrapped))
+    except Exception:
+        pass
+
+    try:
+        raw = bytes(pixel_obj)  # type: ignore[arg-type]
+        if len(raw) == expected:
+            return (raw, raw)
+    except Exception:
+        pass
+    return (None, None)

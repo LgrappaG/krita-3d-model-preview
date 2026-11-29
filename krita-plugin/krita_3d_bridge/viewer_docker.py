@@ -102,7 +102,7 @@ class Krita3DViewerDocker(DockWidget):
         self._active_workers: Set[_ModelLoadWorker] = set()
 
         self._sync = KritaSyncManager(parent=self, ignored_widget=self)
-        self._sync.rectUpdated.connect(self._on_krita_rect_updated)
+        self._sync.rectsBatchUpdated.connect(self._on_krita_rects_batch_updated)
         self._sync.syncFinished.connect(self._on_krita_sync_finished)
         self._sync.syncRequested.connect(self._on_krita_image_synced)
         self._sync.documentsChanged.connect(self._refresh_material_combos)
@@ -188,6 +188,7 @@ class Krita3DViewerDocker(DockWidget):
         # --- Vertical QSplitter: Viewport + Tabs ---
         self._splitter = QSplitter(VERTICAL_ORIENTATION)
         self._viewport = self._create_viewport(msaa_samples=0)
+        self._sync.set_visibility_widget(self._viewport)
         self._splitter.addWidget(self._viewport)
 
         self._tabs = QTabWidget()
@@ -211,6 +212,7 @@ class Krita3DViewerDocker(DockWidget):
         vp = ViewportGLWidget(self, msaa_samples=msaa_samples)
         vp.modelDropped.connect(self.load_model_from_path)
         vp.glError.connect(self._set_status_error)
+        vp.visibilityChanged.connect(self._sync.on_visibility_changed)
         return vp
 
     def _build_objects_tab(self) -> QWidget:
@@ -608,11 +610,14 @@ class Krita3DViewerDocker(DockWidget):
 
         if kind == "none":
             self._mat_images.pop(mat_id, None)
+            self._viewport.bind_material_to_doc(mat_id, None)
             self._viewport.set_material_image(mat_id, None)
         elif kind == "krita":
             self._mat_images.pop(mat_id, None)
-            self._sync.sync_doc_now(source, force=True)
+            self._viewport.bind_material_to_doc(mat_id, source)
+            self._sync.sync_doc_now(source, force=not self._viewport.has_doc_texture(source))
         elif kind == "file":
+            self._viewport.bind_material_to_doc(mat_id, None)
             img = QImage(source)
             if not img.isNull():
                 self._mat_images[mat_id] = img
@@ -638,6 +643,7 @@ class Krita3DViewerDocker(DockWidget):
         self._mat_images[mat_id] = img
         self._update_watched_docs()
         self._refresh_material_combos()
+        self._viewport.bind_material_to_doc(mat_id, None)
         self._viewport.set_material_image(mat_id, img)
         self._set_status_info(f"File texture: {os.path.basename(path)} ({img.width()}x{img.height()})")
 
@@ -657,33 +663,25 @@ class Krita3DViewerDocker(DockWidget):
             b.source for b in self._mat_bindings.values() if b.kind == "krita" and b.source
         }
         self._sync.set_watched_doc_ids(watched)
+        self._viewport.prune_unused_doc_textures(watched)
 
-    def _on_krita_rect_updated(
+    def _on_krita_rects_batch_updated(
         self,
         doc_id: str,
         tex_w: int,
         tex_h: int,
-        x: int,
-        y: int,
-        w: int,
-        h: int,
-        raw_bytes: bytes,
+        batch: object,
         is_bgra: bool,
     ) -> None:
-        for mat_id, binding in self._mat_bindings.items():
-            if binding.kind == "krita" and binding.source == doc_id:
-                self._viewport.update_material_rect(
-                    mat_id,
-                    tex_w,
-                    tex_h,
-                    x,
-                    y,
-                    w,
-                    h,
-                    raw_bytes,
-                    is_bgra=is_bgra,
-                    redraw=False,
-                )
+        if isinstance(batch, list) and batch:
+            self._viewport.update_doc_rects_batch(
+                doc_id,
+                tex_w,
+                tex_h,
+                batch,
+                is_bgra=is_bgra,
+                redraw=False,
+            )
 
     def _on_krita_sync_finished(
         self,
@@ -870,6 +868,9 @@ class Krita3DViewerDocker(DockWidget):
         new_vp = self._create_viewport(msaa_samples=samples)
         if self._scene is not None:
             new_vp.set_scene(self._scene)
+            for mat_id, binding in self._mat_bindings.items():
+                if binding.kind == "krita" and binding.source:
+                    new_vp.bind_material_to_doc(mat_id, binding.source)
             for mat_id, img in self._mat_images.items():
                 new_vp.set_material_image(mat_id, img)
         new_vp.restore_snapshot(snap)
@@ -878,6 +879,7 @@ class Krita3DViewerDocker(DockWidget):
         old_vp.setParent(None)
         old_vp.deleteLater()
         self._viewport = new_vp
+        self._sync.set_visibility_widget(new_vp)
 
         QTimer.singleShot(50, lambda: self._sync.sync_all_watched_now(force=True))
 

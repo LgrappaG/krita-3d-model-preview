@@ -1,4 +1,5 @@
 from array import array
+import ctypes
 import os
 import struct
 import sys
@@ -7,20 +8,24 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from krita_3d_bridge.gl_backend import create_gl_backend  # noqa: E402
+from krita_3d_bridge.gl_backend import create_gl_backend, resolve_gl_pixel_data  # noqa: E402
 from krita_3d_bridge.mesh_data import (  # noqa: E402
     VERTEX_STRIDE_FLOATS,
     align_rect_to_divisor,
+    append_stroke_point,
     apply_sparse_blendshapes,
     build_wireframe_indices_u16,
+    compute_adaptive_debounce_ms,
     compute_strip_ranges,
     compute_tex_divisor,
+    compute_tile_grid,
     compute_union_bounds_rect,
     compute_viewport_target_size,
     expand_mirrored_rects,
     fast_strip_crc,
     find_loader_executable,
     load_model_via_helper,
+    merge_overlapping_rects,
 )
 
 
@@ -176,6 +181,58 @@ class MeshDataAndGLTests(unittest.TestCase):
         self.assertIsNotNone(backend.glPixelStorei)
         self.assertIsNotNone(backend.glTexImage2D)
         self.assertIsNotNone(backend.glTexSubImage2D)
+
+    def test_tile_grid_chunked_strokes_rect_merge_and_adaptive_debounce(self) -> None:
+        self.assertEqual(
+            compute_tile_grid(1024, 1024, 512),
+            [(0, 0, 512, 512), (512, 0, 512, 512), (0, 512, 512, 512), (512, 512, 512, 512)],
+        )
+        self.assertEqual(
+            compute_tile_grid(600, 300, 512),
+            [(0, 0, 512, 300), (512, 0, 88, 300)],
+        )
+        self.assertEqual(compute_tile_grid(0, 512, 512), [])
+
+        # Diagonal stroke splits into multiple overlapping small chunks capped at max_chunks
+        chunks = []
+        prev = None
+        for step in range(0, 1800, 120):
+            pt = (float(step), float(step))
+            append_stroke_point(chunks, prev, pt[0], pt[1], max_span=256.0, max_chunks=6)
+            prev = pt
+        self.assertEqual(len(chunks), 6)
+        self.assertLessEqual(chunks[0][2] - chunks[0][0], 256.0)
+        self.assertGreater(chunks[-1][2] - chunks[-1][0], 256.0)
+        self.assertEqual(chunks[1][0], chunks[0][2])
+
+        # Overlapping & nearby rects merge cleanly, disjoint rects stay separate
+        merged = merge_overlapping_rects(
+            [(0, 0, 100, 100), (110, 20, 80, 80), (500, 500, 64, 64)],
+            gap=16,
+        )
+        self.assertEqual(merged, [(0, 0, 190, 100), (500, 500, 64, 64)])
+
+        self.assertEqual(compute_adaptive_debounce_ms(80, 15.0), 80)
+        scaled = compute_adaptive_debounce_ms(80, 60.0)
+        self.assertGreater(scaled, 80)
+        self.assertLessEqual(scaled, 350)
+        self.assertEqual(compute_adaptive_debounce_ms(80, 9999.0), 300)
+
+    def test_resolve_gl_pixel_data_zero_copy_and_size_guards(self) -> None:
+        raw_ba = bytearray(b"\x11\x22\x33\x44" * 16)
+        gl_arg, keep_alive = resolve_gl_pixel_data(raw_ba, 4, 4)
+        self.assertIs(keep_alive, raw_ba)
+        self.assertIsNotNone(gl_arg)
+        src_addr = ctypes.addressof((ctypes.c_ubyte * len(raw_ba)).from_buffer(raw_ba))
+        self.assertEqual(ctypes.addressof(gl_arg), src_addr)  # type: ignore[arg-type]
+
+        raw_bytes = bytes(raw_ba)
+        gl_b, keep_b = resolve_gl_pixel_data(raw_bytes, 4, 4)
+        self.assertIs(gl_b, raw_bytes)
+        self.assertIs(keep_b, raw_bytes)
+
+        self.assertEqual(resolve_gl_pixel_data(raw_ba, 8, 8), (None, None))
+        self.assertEqual(resolve_gl_pixel_data(None, 4, 4), (None, None))
 
 
 if __name__ == "__main__":
