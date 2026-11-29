@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native in-Krita 3D Model Preview DockWidget."""
+"""Native in-Krita 3D Model Preview DockWidget with Objects, Materials, and Blendshapes."""
 
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Optional, Set
 
 from krita import DockWidget
 
 from .krita_sync import KritaSyncManager
-from .mesh_data import SceneData, load_model_via_helper
+from .mesh_data import ObjectData, SceneData, load_model_via_helper
 from .qt_compat import (
+    HORIZONTAL_ORIENTATION,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -20,8 +21,10 @@ from .qt_compat import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSplitter,
     QTabWidget,
+    QTimer,
     QVBoxLayout,
     QWidget,
     VERTICAL_ORIENTATION,
@@ -54,6 +57,15 @@ class _MaterialCardRefs:
     alpha_clip_chk: QCheckBox
 
 
+@dataclass
+class _BlendShapeRowRefs:
+    bs_index: int
+    name_lower: str
+    container: QWidget
+    slider: QSlider
+    pct_label: QLabel
+
+
 class Krita3DViewerDocker(DockWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -63,9 +75,14 @@ class Krita3DViewerDocker(DockWidget):
         self._obj_rows: Dict[int, _ObjectRowRefs] = {}
         self._mat_bindings: Dict[int, _MaterialBinding] = {}
         self._mat_cards: Dict[int, _MaterialCardRefs] = {}
+        self._mat_images: Dict[int, QImage] = {}
+        self._bs_rows: Dict[int, _BlendShapeRowRefs] = {}
+        self._bs_weights_by_obj: Dict[int, Dict[int, float]] = {}
         self._populating_combos = False
 
-        self._sync = KritaSyncManager(parent=self)
+        self._sync = KritaSyncManager(parent=self, ignored_widget=self)
+        self._sync.rectUpdated.connect(self._on_krita_rect_updated)
+        self._sync.syncFinished.connect(self._on_krita_sync_finished)
         self._sync.syncRequested.connect(self._on_krita_image_synced)
         self._sync.documentsChanged.connect(self._refresh_material_combos)
 
@@ -111,27 +128,42 @@ class Krita3DViewerDocker(DockWidget):
         self._panel_btn.setChecked(True)
         self._panel_btn.toggled.connect(self._on_toggle_panel)
 
-        self._quality_combo = QComboBox()
-        self._quality_combo.addItem("2K Fast", 2048)
-        self._quality_combo.addItem("4K Full", 0)
-        self._quality_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self._msaa_btn = QPushButton("MSAA")
+        self._msaa_btn.setCheckable(True)
+        self._msaa_btn.setToolTip("Toggle 4x MSAA anti-aliasing")
+        self._msaa_btn.toggled.connect(self._on_toggle_msaa)
+
+        self._viewport_cap_combo = QComboBox()
+        self._viewport_cap_combo.setToolTip("Viewport render resolution cap")
+        self._viewport_cap_combo.addItem("VP: Native", "native")
+        self._viewport_cap_combo.addItem("VP: 1080p", "1080p")
+        self._viewport_cap_combo.addItem("VP: 720p", "720p")
+        self._viewport_cap_combo.addItem("VP: 50%", "50%")
+        self._viewport_cap_combo.currentIndexChanged.connect(self._on_viewport_cap_changed)
+
+        self._tex_cap_combo = QComboBox()
+        self._tex_cap_combo.setToolTip("Max 3D texture resolution (lower saves VRAM)")
+        self._tex_cap_combo.addItem("Tex: Native", 0)
+        self._tex_cap_combo.addItem("Tex: 2K", 2048)
+        self._tex_cap_combo.addItem("Tex: 1K", 1024)
+        self._tex_cap_combo.currentIndexChanged.connect(self._on_tex_cap_changed)
 
         bar2.addWidget(self._reset_btn)
         bar2.addWidget(self._panel_btn)
-        bar2.addWidget(QLabel("Quality:"))
-        bar2.addWidget(self._quality_combo, 1)
+        bar2.addWidget(self._msaa_btn)
+        bar2.addWidget(self._viewport_cap_combo, 1)
+        bar2.addWidget(self._tex_cap_combo, 1)
         root_layout.addLayout(bar2)
 
         # --- Vertical QSplitter: Viewport + Tabs ---
         self._splitter = QSplitter(VERTICAL_ORIENTATION)
-        self._viewport = ViewportGLWidget(self)
-        self._viewport.modelDropped.connect(self.load_model_from_path)
-        self._viewport.glError.connect(self._set_status_error)
+        self._viewport = self._create_viewport(msaa_samples=0)
         self._splitter.addWidget(self._viewport)
 
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_objects_tab(), "Objects")
         self._tabs.addTab(self._build_materials_tab(), "Materials")
+        self._tabs.addTab(self._build_blendshapes_tab(), "Blendshapes")
         self._splitter.addWidget(self._tabs)
         self._splitter.setStretchFactor(0, 3)
         self._splitter.setStretchFactor(1, 2)
@@ -143,6 +175,12 @@ class Krita3DViewerDocker(DockWidget):
         root_layout.addWidget(self._status_label)
 
         self.setWidget(root)
+
+    def _create_viewport(self, msaa_samples: int) -> ViewportGLWidget:
+        vp = ViewportGLWidget(self, msaa_samples=msaa_samples)
+        vp.modelDropped.connect(self.load_model_from_path)
+        vp.glError.connect(self._set_status_error)
+        return vp
 
     def _build_objects_tab(self) -> QWidget:
         tab = QWidget()
@@ -188,18 +226,21 @@ class Krita3DViewerDocker(DockWidget):
 
         top = QHBoxLayout()
         top.setSpacing(4)
-        self._auto_sync_chk = QCheckBox("Sync on pen release")
-        self._auto_sync_chk.setChecked(True)
-        self._auto_sync_chk.toggled.connect(self._sync.set_auto_sync)
+        self._sync_mode_combo = QComboBox()
+        self._sync_mode_combo.setToolTip("Krita texture sync behavior")
+        self._sync_mode_combo.addItem("Auto (Brush Rect)", (80, 250))
+        self._sync_mode_combo.addItem("Relaxed (600ms)", (250, 600))
+        self._sync_mode_combo.addItem("Manual Only", (0, 0))
+        self._sync_mode_combo.currentIndexChanged.connect(self._on_sync_mode_changed)
 
         sync_now_btn = QPushButton("Sync Now")
-        sync_now_btn.clicked.connect(self._sync.sync_all_watched_now)
+        sync_now_btn.clicked.connect(lambda: self._sync.sync_all_watched_now(force=True))
 
         refresh_docs_btn = QPushButton("Refresh")
         refresh_docs_btn.setToolTip("Refresh open Krita documents")
         refresh_docs_btn.clicked.connect(self._refresh_material_combos)
 
-        top.addWidget(self._auto_sync_chk, 1)
+        top.addWidget(self._sync_mode_combo, 1)
         top.addWidget(sync_now_btn)
         top.addWidget(refresh_docs_btn)
         layout.addLayout(top)
@@ -212,6 +253,50 @@ class Krita3DViewerDocker(DockWidget):
         self._mat_list_layout.setSpacing(6)
         self._mat_list_layout.addStretch(1)
         scroll.setWidget(self._mat_list_host)
+        layout.addWidget(scroll, 1)
+        return tab
+
+    def _build_blendshapes_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        self._bs_obj_combo = QComboBox()
+        self._bs_obj_combo.currentIndexChanged.connect(self._on_bs_object_changed)
+
+        reset_all_btn = QPushButton("Reset All")
+        reset_all_btn.clicked.connect(self._on_reset_all_blendshapes)
+
+        top.addWidget(self._bs_obj_combo, 1)
+        top.addWidget(reset_all_btn)
+        layout.addLayout(top)
+
+        flt = QHBoxLayout()
+        flt.setSpacing(4)
+        self._bs_filter = QLineEdit()
+        self._bs_filter.setPlaceholderText("Filter blendshapes...")
+        self._bs_filter.textChanged.connect(self._apply_blendshape_filter)
+
+        self._bs_active_only_chk = QCheckBox("Active Only")
+        self._bs_active_only_chk.toggled.connect(self._apply_blendshape_filter)
+
+        flt.addWidget(self._bs_filter, 1)
+        flt.addWidget(self._bs_active_only_chk)
+        layout.addLayout(flt)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self._bs_list_host = QWidget()
+        self._bs_list_layout = QVBoxLayout(self._bs_list_host)
+        self._bs_list_layout.setContentsMargins(2, 2, 2, 2)
+        self._bs_list_layout.setSpacing(4)
+        self._bs_empty_label = QLabel("No blendshapes on loaded model.")
+        self._bs_list_layout.addWidget(self._bs_empty_label)
+        self._bs_list_layout.addStretch(1)
+        scroll.setWidget(self._bs_list_host)
         layout.addWidget(scroll, 1)
         return tab
 
@@ -239,14 +324,26 @@ class Krita3DViewerDocker(DockWidget):
             return
 
         self._scene = scene
+        self._mat_images.clear()
+        self._bs_weights_by_obj = {
+            obj.id: {
+                bs.index: bs.default_weight
+                for bs in obj.blendshapes
+                if abs(bs.default_weight) > 1e-6
+            }
+            for obj in scene.objects
+        }
         self._viewport.set_scene(scene)
         self._rebuild_objects_list(scene)
         self._rebuild_materials_list(scene)
+        self._rebuild_blendshape_objects(scene)
         self._update_watched_docs()
 
         total_tris = sum(o.triangle_count for o in scene.objects)
+        total_bs = sum(len(o.blendshapes) for o in scene.objects)
+        bs_part = f" · {total_bs} shapes" if total_bs > 0 else ""
         self._set_status_info(
-            f"{scene.file_name} · {len(scene.objects)} objects · {len(scene.materials)} mats · {total_tris:,} tris"
+            f"{scene.file_name} · {len(scene.objects)} objects · {len(scene.materials)} mats · {total_tris:,} tris{bs_part}"
         )
 
     # --- Objects (Outliner) ---
@@ -337,7 +434,7 @@ class Krita3DViewerDocker(DockWidget):
             row.visible_chk.blockSignals(False)
         self._apply_object_filter(self._obj_filter.text())
 
-    # --- Materials & Manual Texture Assignment (Zero auto-matching!) ---
+    # --- Materials & Manual Texture Assignment ---
 
     def _rebuild_materials_list(self, scene: SceneData) -> None:
         self._clear_layout_items(self._mat_list_layout)
@@ -350,7 +447,6 @@ class Krita3DViewerDocker(DockWidget):
                 obj_count_by_mat[mid] = obj_count_by_mat.get(mid, 0) + 1
 
         for mat in scene.materials:
-            # Explicit default: unbound ("none"). Never auto-match!
             self._mat_bindings[mat.id] = _MaterialBinding(kind="none")
 
             card = QFrame()
@@ -446,16 +542,15 @@ class Krita3DViewerDocker(DockWidget):
         self._update_watched_docs()
 
         if kind == "none":
+            self._mat_images.pop(mat_id, None)
             self._viewport.set_material_image(mat_id, None)
         elif kind == "krita":
-            res = self._sync.read_document_image(source)
-            if res is not None:
-                img, elapsed_ms = res
-                self._viewport.set_material_image(mat_id, img)
-                self._set_status_info(f"Texture assigned ({img.width()}x{img.height()}) · {elapsed_ms} ms")
+            self._mat_images.pop(mat_id, None)
+            self._sync.sync_doc_now(source, force=True)
         elif kind == "file":
             img = QImage(source)
             if not img.isNull():
+                self._mat_images[mat_id] = img
                 self._viewport.set_material_image(mat_id, img)
 
     def _on_pick_texture_file(self, mat_id: int) -> None:
@@ -475,6 +570,7 @@ class Krita3DViewerDocker(DockWidget):
         binding = self._mat_bindings.setdefault(mat_id, _MaterialBinding(kind="none"))
         binding.kind = "file"
         binding.source = path
+        self._mat_images[mat_id] = img
         self._update_watched_docs()
         self._refresh_material_combos()
         self._viewport.set_material_image(mat_id, img)
@@ -497,10 +593,51 @@ class Krita3DViewerDocker(DockWidget):
         }
         self._sync.set_watched_doc_ids(watched)
 
+    def _on_krita_rect_updated(
+        self,
+        doc_id: str,
+        tex_w: int,
+        tex_h: int,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        raw_bytes: bytes,
+        is_bgra: bool,
+    ) -> None:
+        for mat_id, binding in self._mat_bindings.items():
+            if binding.kind == "krita" and binding.source == doc_id:
+                self._viewport.update_material_rect(
+                    mat_id,
+                    tex_w,
+                    tex_h,
+                    x,
+                    y,
+                    w,
+                    h,
+                    raw_bytes,
+                    is_bgra=is_bgra,
+                    redraw=False,
+                )
+
+    def _on_krita_sync_finished(
+        self,
+        _doc_id: str,
+        tex_w: int,
+        tex_h: int,
+        summary_label: str,
+        elapsed_ms: int,
+    ) -> None:
+        if summary_label.startswith("0/"):
+            return
+        self._viewport.update()
+        self._set_status_info(f"Sync: {tex_w}x{tex_h} ({summary_label}) · {elapsed_ms} ms")
+
     def _on_krita_image_synced(self, doc_id: str, image: QImage, elapsed_ms: int) -> None:
         updated_any = False
         for mat_id, binding in self._mat_bindings.items():
             if binding.kind == "krita" and binding.source == doc_id:
+                self._mat_images[mat_id] = image
                 self._viewport.set_material_image(mat_id, image)
                 updated_any = True
         if updated_any:
@@ -508,7 +645,118 @@ class Krita3DViewerDocker(DockWidget):
                 f"Sync: {image.width()}x{image.height()} · {elapsed_ms} ms"
             )
 
-    # --- Toolbar actions ---
+    # --- Blendshapes ---
+
+    def _rebuild_blendshape_objects(self, scene: SceneData) -> None:
+        self._bs_obj_combo.blockSignals(True)
+        self._bs_obj_combo.clear()
+        for obj in scene.objects:
+            if obj.blendshapes:
+                self._bs_obj_combo.addItem(f"{obj.name} ({len(obj.blendshapes)})", obj.id)
+        self._bs_obj_combo.blockSignals(False)
+        self._rebuild_blendshape_sliders()
+
+    def _get_selected_bs_object(self) -> Optional[ObjectData]:
+        if self._scene is None or self._bs_obj_combo.count() == 0:
+            return None
+        obj_id = self._bs_obj_combo.currentData()
+        for obj in self._scene.objects:
+            if obj.id == obj_id:
+                return obj
+        return None
+
+    def _on_bs_object_changed(self, _idx: int) -> None:
+        self._rebuild_blendshape_sliders()
+
+    def _rebuild_blendshape_sliders(self) -> None:
+        self._clear_layout_items(self._bs_list_layout)
+        self._bs_rows.clear()
+
+        obj = self._get_selected_bs_object()
+        if obj is None or not obj.blendshapes:
+            lbl = QLabel("No blendshapes on loaded model.")
+            self._bs_list_layout.addWidget(lbl)
+            self._bs_list_layout.addStretch(1)
+            return
+
+        weights = self._bs_weights_by_obj.setdefault(obj.id, {})
+        for bs in obj.blendshapes:
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(2, 1, 2, 1)
+            row.setSpacing(6)
+
+            name_lbl = QLabel(bs.name)
+            name_lbl.setMinimumWidth(95)
+            name_lbl.setMaximumWidth(140)
+            name_lbl.setToolTip(bs.name)
+
+            pct_val = int(round(weights.get(bs.index, 0.0) * 100.0))
+            slider = QSlider(HORIZONTAL_ORIENTATION)
+            slider.setRange(0, 100)
+            slider.setValue(pct_val)
+
+            pct_lbl = QLabel(f"{pct_val}%")
+            pct_lbl.setMinimumWidth(36)
+
+            slider.valueChanged.connect(
+                lambda val, oid=obj.id, bidx=bs.index, pl=pct_lbl: self._on_bs_slider_changed(
+                    oid, bidx, val, pl
+                )
+            )
+
+            row.addWidget(name_lbl)
+            row.addWidget(slider, 1)
+            row.addWidget(pct_lbl)
+            self._bs_list_layout.addWidget(row_w)
+
+            self._bs_rows[bs.index] = _BlendShapeRowRefs(
+                bs_index=bs.index,
+                name_lower=bs.name.lower(),
+                container=row_w,
+                slider=slider,
+                pct_label=pct_lbl,
+            )
+
+        self._bs_list_layout.addStretch(1)
+        self._apply_blendshape_filter()
+
+    def _on_bs_slider_changed(
+        self, obj_id: int, bs_index: int, value: int, pct_label: QLabel
+    ) -> None:
+        pct_label.setText(f"{value}%")
+        w = value / 100.0
+        weights = self._bs_weights_by_obj.setdefault(obj_id, {})
+        if value == 0:
+            weights.pop(bs_index, None)
+        else:
+            weights[bs_index] = w
+        self._viewport.set_blendshape_weight(obj_id, bs_index, w)
+        if self._bs_active_only_chk.isChecked():
+            self._apply_blendshape_filter()
+
+    def _on_reset_all_blendshapes(self) -> None:
+        obj = self._get_selected_bs_object()
+        if obj is None:
+            return
+        self._bs_weights_by_obj[obj.id] = {}
+        for row in self._bs_rows.values():
+            row.slider.blockSignals(True)
+            row.slider.setValue(0)
+            row.slider.blockSignals(False)
+            row.pct_label.setText("0%")
+        self._viewport.reset_object_blendshapes(obj.id)
+        self._apply_blendshape_filter()
+
+    def _apply_blendshape_filter(self, *_args) -> None:
+        q = self._bs_filter.text().strip().lower()
+        active_only = self._bs_active_only_chk.isChecked()
+        for row in self._bs_rows.values():
+            matches_q = (not q) or (q in row.name_lower)
+            matches_active = (not active_only) or (row.slider.value() > 0)
+            row.container.setVisible(matches_q and matches_active)
+
+    # --- Toolbar & Performance Controls ---
 
     def _on_shade_changed(self, idx: int) -> None:
         mode = self._shade_combo.itemData(idx)
@@ -527,11 +775,45 @@ class Krita3DViewerDocker(DockWidget):
     def _on_toggle_panel(self, checked: bool) -> None:
         self._tabs.setVisible(checked)
 
-    def _on_quality_changed(self, idx: int) -> None:
-        val = self._quality_combo.itemData(idx)
+    def _on_viewport_cap_changed(self, idx: int) -> None:
+        val = self._viewport_cap_combo.itemData(idx)
+        if isinstance(val, str):
+            self._viewport.set_viewport_res_mode(val)
+
+    def _on_tex_cap_changed(self, idx: int) -> None:
+        val = self._tex_cap_combo.itemData(idx)
         if isinstance(val, int):
-            self._sync.set_max_dim(val)
-            self._sync.sync_all_watched_now()
+            self._sync.set_max_tex_dim(val)
+
+    def _on_sync_mode_changed(self, idx: int) -> None:
+        val = self._sync_mode_combo.itemData(idx)
+        if isinstance(val, tuple) and len(val) == 2:
+            brush_ms, strip_ms = int(val[0]), int(val[1])
+            if brush_ms <= 0:
+                self._sync.set_auto_sync(False)
+            else:
+                self._sync.set_auto_sync(True)
+                self._sync.set_sync_delays(brush_ms, strip_ms)
+
+    def _on_toggle_msaa(self, checked: bool) -> None:
+        samples = 4 if checked else 0
+        snap = self._viewport.export_snapshot()
+        old_vp = self._viewport
+        old_vp.cleanup_gl()
+
+        new_vp = self._create_viewport(msaa_samples=samples)
+        if self._scene is not None:
+            new_vp.set_scene(self._scene)
+            for mat_id, img in self._mat_images.items():
+                new_vp.set_material_image(mat_id, img)
+        new_vp.restore_snapshot(snap)
+
+        self._splitter.replaceWidget(0, new_vp)
+        old_vp.setParent(None)
+        old_vp.deleteLater()
+        self._viewport = new_vp
+
+        QTimer.singleShot(50, lambda: self._sync.sync_all_watched_now(force=True))
 
     def _set_status_info(self, text: str) -> None:
         self._status_label.setStyleSheet("")

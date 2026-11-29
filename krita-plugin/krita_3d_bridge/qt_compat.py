@@ -2,16 +2,19 @@
 """Compatibility layer supporting PyQt5 (Krita 5.x) and PyQt6."""
 
 try:
-    from PyQt6.QtCore import QEvent, QObject, QPoint, QSize, QTimer, Qt, pyqtSignal
+    from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QTimer, Qt, pyqtSignal
     from PyQt6.QtGui import (
         QColor,
         QImage,
         QMatrix4x4,
         QOpenGLBuffer,
         QOpenGLContext,
+        QOpenGLFramebufferObject,
+        QOpenGLFramebufferObjectFormat,
         QOpenGLShader,
         QOpenGLShaderProgram,
         QOpenGLTexture,
+        QSurfaceFormat,
         QVector3D,
     )
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
@@ -27,6 +30,7 @@ try:
         QPushButton,
         QScrollArea,
         QSizePolicy,
+        QSlider,
         QSplitter,
         QTabWidget,
         QVBoxLayout,
@@ -41,28 +45,40 @@ try:
     RIGHT_BUTTON = Qt.MouseButton.RightButton
     SHIFT_MODIFIER = Qt.KeyboardModifier.ShiftModifier
     VERTICAL_ORIENTATION = Qt.Orientation.Vertical
+    HORIZONTAL_ORIENTATION = Qt.Orientation.Horizontal
+    EVENT_MOUSE_PRESS = QEvent.Type.MouseButtonPress
+    EVENT_MOUSE_MOVE = QEvent.Type.MouseMove
     EVENT_MOUSE_RELEASE = QEvent.Type.MouseButtonRelease
+    EVENT_TABLET_PRESS = QEvent.Type.TabletPress
+    EVENT_TABLET_MOVE = QEvent.Type.TabletMove
     EVENT_TABLET_RELEASE = QEvent.Type.TabletRelease
     EVENT_KEY_RELEASE = QEvent.Type.KeyRelease
+    IGNORE_ASPECT_RATIO = Qt.AspectRatioMode.IgnoreAspectRatio
+    FAST_TRANSFORMATION = Qt.TransformationMode.FastTransformation
     GL_VERTEX_SHADER = QOpenGLShader.ShaderTypeBit.Vertex
     GL_FRAGMENT_SHADER = QOpenGLShader.ShaderTypeBit.Fragment
     GL_BUFFER_VERTEX = QOpenGLBuffer.Type.VertexBuffer
     GL_BUFFER_INDEX = QOpenGLBuffer.Type.IndexBuffer
     GL_USAGE_STATIC_DRAW = QOpenGLBuffer.UsagePattern.StaticDraw
+    GL_USAGE_DYNAMIC_DRAW = QOpenGLBuffer.UsagePattern.DynamicDraw
     GL_TEX_REPEAT = QOpenGLTexture.WrapMode.Repeat
     GL_TEX_LINEAR_MIPMAP = QOpenGLTexture.Filter.LinearMipMapLinear
     GL_TEX_LINEAR = QOpenGLTexture.Filter.Linear
+    FBO_COMBINED_DEPTH_STENCIL = QOpenGLFramebufferObject.Attachment.CombinedDepthStencil
 except ImportError:
-    from PyQt5.QtCore import QEvent, QObject, QPoint, QSize, QTimer, Qt, pyqtSignal  # type: ignore
+    from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QSize, QTimer, Qt, pyqtSignal  # type: ignore
     from PyQt5.QtGui import (  # type: ignore
         QColor,
         QImage,
         QMatrix4x4,
         QOpenGLBuffer,
         QOpenGLContext,
+        QOpenGLFramebufferObject,
+        QOpenGLFramebufferObjectFormat,
         QOpenGLShader,
         QOpenGLShaderProgram,
         QOpenGLTexture,
+        QSurfaceFormat,
         QVector3D,
     )
     from PyQt5.QtWidgets import (  # type: ignore
@@ -78,6 +94,7 @@ except ImportError:
         QPushButton,
         QScrollArea,
         QSizePolicy,
+        QSlider,
         QSplitter,
         QTabWidget,
         QVBoxLayout,
@@ -92,14 +109,51 @@ except ImportError:
     RIGHT_BUTTON = Qt.RightButton
     SHIFT_MODIFIER = Qt.ShiftModifier
     VERTICAL_ORIENTATION = Qt.Vertical
+    HORIZONTAL_ORIENTATION = Qt.Horizontal
+    EVENT_MOUSE_PRESS = QEvent.MouseButtonPress
+    EVENT_MOUSE_MOVE = QEvent.MouseMove
     EVENT_MOUSE_RELEASE = QEvent.MouseButtonRelease
+    EVENT_TABLET_PRESS = QEvent.TabletPress
+    EVENT_TABLET_MOVE = QEvent.TabletMove
     EVENT_TABLET_RELEASE = QEvent.TabletRelease
     EVENT_KEY_RELEASE = QEvent.KeyRelease
+    IGNORE_ASPECT_RATIO = Qt.IgnoreAspectRatio
+    FAST_TRANSFORMATION = Qt.FastTransformation
     GL_VERTEX_SHADER = QOpenGLShader.Vertex
     GL_FRAGMENT_SHADER = QOpenGLShader.Fragment
     GL_BUFFER_VERTEX = QOpenGLBuffer.VertexBuffer
     GL_BUFFER_INDEX = QOpenGLBuffer.IndexBuffer
     GL_USAGE_STATIC_DRAW = QOpenGLBuffer.StaticDraw
+    GL_USAGE_DYNAMIC_DRAW = QOpenGLBuffer.DynamicDraw
     GL_TEX_REPEAT = QOpenGLTexture.Repeat
     GL_TEX_LINEAR_MIPMAP = QOpenGLTexture.LinearMipMapLinear
     GL_TEX_LINEAR = QOpenGLTexture.Linear
+    FBO_COMBINED_DEPTH_STENCIL = QOpenGLFramebufferObject.CombinedDepthStencil
+
+
+def qimage_argb32_tight_bytes(image: QImage) -> bytes:
+    """Return tightly packed ARGB32/BGRA8 bytes from QImage without channel swizzling."""
+    if image.isNull():
+        return b""
+    img = image if image.format() == IMAGE_FORMAT_ARGB32 else image.convertToFormat(IMAGE_FORMAT_ARGB32)
+    w = img.width()
+    h = img.height()
+    if w <= 0 or h <= 0:
+        return b""
+
+    ptr = img.constBits()
+    if QT_IS_PYQT6:
+        byte_count = img.sizeInBytes()
+        raw_bytes = bytes(ptr.asarray(byte_count))
+    else:
+        byte_count = img.byteCount()
+        ptr.setsize(byte_count)
+        raw_bytes = bytes(ptr)
+
+    stride = img.bytesPerLine()
+    row_bytes = w * 4
+    if stride == row_bytes:
+        return raw_bytes[: row_bytes * h]
+
+    mv = memoryview(raw_bytes)
+    return b"".join(bytes(mv[y * stride : y * stride + row_bytes]) for y in range(h))

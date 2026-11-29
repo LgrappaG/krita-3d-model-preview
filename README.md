@@ -4,11 +4,12 @@ Native **in-Krita 3D viewport dock** (`PyQt5 QOpenGLWidget` + Rust `ufbx`/`gltf`
 
 ## Features
 - **Runs directly inside Krita** (`Settings → Dockers → 3D Model Preview`) — no external companion app needed.
-- **Zero-lag sync:** Only reads Krita canvas pixels on pen/mouse release (`MouseButtonRelease` / `TabletRelease`), never mid-stroke.
-- **Multi-format mesh support:** `.fbx`, `.glb`, `.gltf`, and `.obj` parsed via a fast Rust helper (`ufbx`, `gltf`, `tobj`).
+- **True Brush Dirty-Rect + Strip Fallback Sync:** Tracks canvas stroke bounds via Krita's coordinate transforms and updates **only the painted pixels** (+ automatic `Mirror X`/`Mirror Y` symmetry rects) via `glTexSubImage2D` with GPU BGRA swizzling (~1–4 ms). Automatically falls back to time-sliced dirty strips for Undo (`Ctrl+Z`), Fill, and Layer edits, pausing immediately if you start another stroke.
+- **Multi-format mesh support:** `.fbx`, `.glb`, `.gltf`, and `.obj` parsed via a fast Rust helper (`ufbx`, `gltf`, `tobj`) with vertex welding and precomputed wireframe edge buffers.
 - **Object Outliner (`Objects` tab):** Search/filter objects in multi-mesh models, toggle visibility, **Solo**, **Remove (`×`)**, **Show All**, or **Restore**.
 - **Manual Texture Assignment (`Materials` tab):** Zero auto-matching — every material slot defaults to `None`. Bind any open Krita document or pick a local image (`PNG`/`JPG`/`TGA`/`WEBP`/`BMP`), plus per-material `2-Sided` and `Alpha Clip`.
-- **Shading & Viewport Controls:** `Unlit`, `Lit`, `Clay`, `Wire` (UV wireframe overlay), `Grid`, and `2K Fast` / `4K Full` sync quality.
+- **Blendshapes (`Blendshapes` tab):** Live `0–100%` sliders for FBX & glTF/GLB morph targets (blink, star eyes, facial expressions) with search, **Active Only** filter, and **Reset All**.
+- **Shading & Viewport Controls:** `Unlit`, `Lit`, `Clay`, `Wire` (UV wireframe overlay), `Grid`, `MSAA` (`4x`), **Viewport Cap** (`Native` / `1080p` / `720p` / `50%`), **Texture Cap** (`Native` / `2K` / `1K`), and **Sync Mode** (`Auto (Brush Rect)` / `Relaxed (600ms)` / `Manual Only`).
 
 ---
 

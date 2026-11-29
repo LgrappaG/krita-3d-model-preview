@@ -21,6 +21,17 @@ GL_UNSIGNED_SHORT = 0x1403
 GL_TEXTURE0 = 0x84C0
 GL_TEXTURE_2D = 0x0DE1
 GL_LEQUAL = 0x0203
+GL_FRAMEBUFFER = 0x8D40
+GL_RGBA = 0x1908
+GL_UNSIGNED_BYTE = 0x1401
+GL_TEXTURE_MIN_FILTER = 0x2801
+GL_TEXTURE_MAG_FILTER = 0x2800
+GL_TEXTURE_WRAP_S = 0x2802
+GL_TEXTURE_WRAP_T = 0x2803
+GL_LINEAR = 0x2601
+GL_REPEAT = 0x2901
+GL_CLAMP_TO_EDGE = 0x812F
+GL_UNPACK_ALIGNMENT = 0x0CF5
 
 
 class GLDrawBackend:
@@ -43,6 +54,45 @@ class GLDrawBackend:
         self.glPolygonOffset = self._bind("glPolygonOffset", [ctypes.c_float, ctypes.c_float])
         self.glActiveTexture = self._bind_optional("glActiveTexture", [ctypes.c_uint])
         self.glBindTexture = self._bind("glBindTexture", [ctypes.c_uint, ctypes.c_uint])
+        self.glGenTextures = self._bind("glGenTextures", [ctypes.c_int, ctypes.POINTER(ctypes.c_uint)])
+        self.glDeleteTextures = self._bind(
+            "glDeleteTextures", [ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        )
+        self.glTexParameteri = self._bind(
+            "glTexParameteri", [ctypes.c_uint, ctypes.c_uint, ctypes.c_int]
+        )
+        self.glPixelStorei = self._bind("glPixelStorei", [ctypes.c_uint, ctypes.c_int])
+        self.glTexImage2D = self._bind(
+            "glTexImage2D",
+            [
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+            ],
+        )
+        self.glTexSubImage2D = self._bind(
+            "glTexSubImage2D",
+            [
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+            ],
+        )
+        self.glBindFramebuffer = self._bind_optional(
+            "glBindFramebuffer", [ctypes.c_uint, ctypes.c_uint]
+        )
         self.glDrawElements = self._bind(
             "glDrawElements", [ctypes.c_uint, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
         )

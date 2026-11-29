@@ -1,3 +1,4 @@
+from array import array
 import os
 import struct
 import sys
@@ -8,7 +9,15 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from krita_3d_bridge.gl_backend import create_gl_backend  # noqa: E402
 from krita_3d_bridge.mesh_data import (  # noqa: E402
+    VERTEX_STRIDE_FLOATS,
+    align_rect_to_divisor,
+    apply_sparse_blendshapes,
     build_wireframe_indices_u16,
+    compute_strip_ranges,
+    compute_tex_divisor,
+    compute_viewport_target_size,
+    expand_mirrored_rects,
+    fast_strip_crc,
     find_loader_executable,
     load_model_via_helper,
 )
@@ -21,7 +30,7 @@ class MeshDataAndGLTests(unittest.TestCase):
         wire_bytes = build_wireframe_indices_u16(tri_bytes)
         self.assertEqual(len(wire_bytes), 5 * 2 * 2)  # 5 edges * 2 vertices * 2 bytes
 
-    def test_end_to_end_rust_loader_and_python_k3m_parser(self) -> None:
+    def test_end_to_end_rust_loader_and_python_k3m2_parser(self) -> None:
         exe = find_loader_executable()
         self.assertTrue(os.path.isfile(exe))
 
@@ -52,8 +61,79 @@ class MeshDataAndGLTests(unittest.TestCase):
             self.assertEqual(len(scene.objects), 2)
             self.assertEqual(scene.objects[0].name, "BodyMesh")
             self.assertEqual(scene.objects[0].triangle_count, 2)
+            # Quad welded to 4 vertices and precomputed 5 wireframe edges (10 indices)
+            self.assertEqual(scene.objects[0].chunks[0].vertex_count, 4)
+            self.assertEqual(scene.objects[0].chunks[0].wire_index_count, 10)
             self.assertEqual(scene.objects[1].name, "HairMesh")
             self.assertEqual(scene.objects[1].triangle_count, 1)
+
+    def test_sparse_blendshapes_combine_and_reset_cleanly(self) -> None:
+        base = array("f", [0.0] * (3 * VERTEX_STRIDE_FLOATS))
+        base[0], base[1], base[2] = 1.0, 2.0, 3.0
+        base[VERTEX_STRIDE_FLOATS + 0] = 4.0
+        work = array("f", base)
+        dirty = set()
+        morph_map = {
+            0: [(0, 0.0, -1.0, 0.0)],
+            1: [(0, 0.5, 0.0, 0.0), (1, 0.0, 2.0, 0.0)],
+        }
+
+        apply_sparse_blendshapes(base, work, dirty, morph_map, {0: 0.5, 1: 1.0})
+        self.assertAlmostEqual(work[0], 1.5, places=5)
+        self.assertAlmostEqual(work[1], 1.5, places=5)
+        self.assertAlmostEqual(work[VERTEX_STRIDE_FLOATS + 1], 2.0, places=5)
+        self.assertEqual(dirty, {0, 1})
+
+        # Reset back to base
+        apply_sparse_blendshapes(base, work, dirty, morph_map, {})
+        self.assertAlmostEqual(work[0], 1.0, places=5)
+        self.assertAlmostEqual(work[1], 2.0, places=5)
+        self.assertAlmostEqual(work[VERTEX_STRIDE_FLOATS + 1], 0.0, places=5)
+        self.assertEqual(dirty, set())
+
+    def test_strip_ranges_and_dirty_crc_detection(self) -> None:
+        self.assertEqual(
+            compute_strip_ranges(4096, 512),
+            [(y, 512) for y in range(0, 4096, 512)],
+        )
+        self.assertEqual(compute_strip_ranges(1000, 512), [(0, 512), (512, 488)])
+
+        strip_a = bytearray(b"\x10" * (2048 * 4))
+        strip_b = bytearray(strip_a)
+        self.assertEqual(fast_strip_crc(bytes(strip_a)), fast_strip_crc(bytes(strip_b)))
+
+        # Mutate a single pixel aligned on stride boundary -> CRC changes
+        strip_b[128] = 0x99
+        self.assertNotEqual(fast_strip_crc(bytes(strip_a)), fast_strip_crc(bytes(strip_b)))
+
+    def test_viewport_and_texture_caps_and_rect_alignment(self) -> None:
+        self.assertEqual(compute_viewport_target_size(3840, 2160, "native"), (3840, 2160))
+        self.assertEqual(compute_viewport_target_size(3840, 2160, "1080p"), (1920, 1080))
+        self.assertEqual(compute_viewport_target_size(3840, 2160, "720p"), (1280, 720))
+        self.assertEqual(compute_viewport_target_size(1200, 900, "1080p"), (1200, 900))  # never upscales
+        self.assertEqual(compute_viewport_target_size(1000, 800, "50%"), (500, 400))
+
+        self.assertEqual(compute_tex_divisor(4096, 4096, 0), 1)
+        self.assertEqual(compute_tex_divisor(4096, 4096, 2048), 2)
+        self.assertEqual(compute_tex_divisor(4096, 4096, 1024), 4)
+
+        # 4K -> 2K alignment (div=2)
+        aligned = align_rect_to_divisor(101, 203, 55, 71, 4096, 4096, 2)
+        self.assertIsNotNone(aligned)
+        sx, sy, sw, sh, dx, dy, dw, dh = aligned  # type: ignore[misc]
+        self.assertEqual((sx % 2, sy % 2, sw % 2, sh % 2), (0, 0, 0, 0))
+        self.assertEqual((dx, dy, dw, dh), (sx // 2, sy // 2, sw // 2, sh // 2))
+
+        # Mirror expansion (X, Y, XY)
+        self.assertEqual(expand_mirrored_rects((10, 20, 50, 40), 1000, 1000, False, False), [(10, 20, 50, 40)])
+        self.assertEqual(
+            expand_mirrored_rects((10, 20, 50, 40), 1000, 1000, True, False),
+            [(10, 20, 50, 40), (940, 20, 50, 40)],
+        )
+        self.assertEqual(
+            len(expand_mirrored_rects((10, 20, 50, 40), 1000, 1000, True, True)),
+            4,
+        )
 
     def test_angle_libglesv2_binds_required_symbols(self) -> None:
         angle_path = r"C:\Program Files\Krita (x64)\bin\libGLESv2.dll"
@@ -65,6 +145,13 @@ class MeshDataAndGLTests(unittest.TestCase):
         self.assertIsNotNone(backend.glDrawElements)
         self.assertIsNotNone(backend.glBindTexture)
         self.assertIsNotNone(backend.glActiveTexture)
+        self.assertIsNotNone(backend.glBindFramebuffer)
+        self.assertIsNotNone(backend.glGenTextures)
+        self.assertIsNotNone(backend.glDeleteTextures)
+        self.assertIsNotNone(backend.glTexParameteri)
+        self.assertIsNotNone(backend.glPixelStorei)
+        self.assertIsNotNone(backend.glTexImage2D)
+        self.assertIsNotNone(backend.glTexSubImage2D)
 
 
 if __name__ == "__main__":

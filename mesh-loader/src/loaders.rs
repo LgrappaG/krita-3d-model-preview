@@ -1,5 +1,6 @@
 use crate::k3m::{
-    compute_face_normal, normalize_scene, MaterialRegistry, RawObject, RawPart, RawScene, Vertex,
+    compute_face_normal, normalize_scene, MaterialRegistry, RawBlendShape, RawObject, RawPart,
+    RawScene, Vertex,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -42,6 +43,68 @@ fn transform_dir_ufbx(m: &ufbx::Matrix, v: ufbx::Vec3) -> [f32; 3] {
     [d.x as f32, d.y as f32, d.z as f32]
 }
 
+fn extract_fbx_blendshapes(mesh: &ufbx::Mesh, world_mat: &ufbx::Matrix) -> Vec<RawBlendShape> {
+    let mut out: Vec<RawBlendShape> = Vec::new();
+    let mut shape_counter = 0usize;
+
+    for deformer in &mesh.blend_deformers {
+        for channel in &deformer.channels {
+            let shape_ref = channel
+                .target_shape
+                .as_ref()
+                .or_else(|| channel.keyframes.last().map(|kf| &kf.shape));
+            let Some(shape) = shape_ref else {
+                continue;
+            };
+
+            shape_counter += 1;
+            let ch_name = channel.element.name.trim();
+            let sh_name = shape.element.name.trim();
+            let name = if !ch_name.is_empty() {
+                ch_name.to_string()
+            } else if !sh_name.is_empty() {
+                sh_name.to_string()
+            } else {
+                format!("Shape_{shape_counter}")
+            };
+
+            let count = shape.offset_vertices.len().min(shape.position_offsets.len());
+            if count == 0 {
+                continue;
+            }
+
+            let has_weights = shape.offset_weights.len() == count;
+            let mut deltas: HashMap<u32, [f32; 3]> = HashMap::with_capacity(count);
+            for i in 0..count {
+                let src_v = shape.offset_vertices[i];
+                let mut d = transform_dir_ufbx(world_mat, shape.position_offsets[i]);
+                if has_weights {
+                    let w = shape.offset_weights[i] as f32;
+                    d[0] *= w;
+                    d[1] *= w;
+                    d[2] *= w;
+                }
+                let entry = deltas.entry(src_v).or_insert([0.0, 0.0, 0.0]);
+                entry[0] += d[0];
+                entry[1] += d[1];
+                entry[2] += d[2];
+            }
+
+            if deltas.is_empty() {
+                continue;
+            }
+
+            out.push(RawBlendShape {
+                name,
+                default_weight: (channel.weight as f32).clamp(0.0, 1.0),
+                deltas,
+            });
+        }
+    }
+
+    out
+}
+
 fn load_fbx(path: &Path, file_name: String) -> Result<RawScene, String> {
     let path_str = path
         .to_str()
@@ -63,8 +126,8 @@ fn load_fbx(path: &Path, file_name: String) -> Result<RawScene, String> {
         let normal_mat = ufbx::matrix_for_normals(&world_mat);
         let has_uv = mesh.vertex_uv.exists;
         let has_normal = mesh.vertex_normal.exists;
+        let has_vertex_indices = !mesh.vertex_indices.is_empty();
 
-        // Build per-local-material triangle lists
         let mut tris_by_mat: HashMap<u32, Vec<[Vertex; 3]>> = HashMap::new();
         let mut tri_indices: Vec<u32> = vec![0; mesh.max_face_triangles * 3];
 
@@ -98,6 +161,7 @@ fn load_fbx(path: &Path, file_name: String) -> Result<RawScene, String> {
                     pos: [0.0; 3],
                     normal: [0.0, 1.0, 0.0],
                     uv: [0.0, 0.0],
+                    src_vertex_index: 0,
                 }; 3];
 
                 for k in 0..3 {
@@ -118,7 +182,18 @@ fn load_fbx(path: &Path, file_name: String) -> Result<RawScene, String> {
                         [0.0, 0.0]
                     };
 
-                    tri_verts[k] = Vertex { pos, normal, uv };
+                    let src_vertex_index = if has_vertex_indices && corner < mesh.vertex_indices.len() {
+                        mesh.vertex_indices[corner]
+                    } else {
+                        corner as u32
+                    };
+
+                    tri_verts[k] = Vertex {
+                        pos,
+                        normal,
+                        uv,
+                        src_vertex_index,
+                    };
                 }
 
                 if !has_normal {
@@ -158,10 +233,13 @@ fn load_fbx(path: &Path, file_name: String) -> Result<RawScene, String> {
             }
         };
 
+        let blendshapes = extract_fbx_blendshapes(mesh, &world_mat);
+
         objects.push(RawObject {
             id: next_obj_id,
             name: obj_name,
             parts,
+            blendshapes,
         });
         next_obj_id += 1;
     }
@@ -206,6 +284,23 @@ fn mat4_transform_dir(m: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn parse_gltf_target_names(mesh: &gltf::Mesh<'_>) -> Vec<String> {
+    let Some(extras) = mesh.extras() else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(extras.get()) else {
+        return Vec::new();
+    };
+    val.get("targetNames")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn load_gltf(path: &Path, file_name: String) -> Result<RawScene, String> {
     let (doc, buffers, _images) =
         gltf::import(path).map_err(|e| format!("Failed to load glTF/GLB: {e}"))?;
@@ -234,6 +329,10 @@ fn load_gltf(path: &Path, file_name: String) -> Result<RawScene, String> {
 
         if let Some(mesh) = node.mesh() {
             let mut parts_by_mat: HashMap<u32, Vec<[Vertex; 3]>> = HashMap::new();
+            let target_names = parse_gltf_target_names(&mesh);
+            let default_weights: Vec<f32> = mesh.weights().map(|w| w.to_vec()).unwrap_or_default();
+            let mut blendshapes: Vec<RawBlendShape> = Vec::new();
+            let mut prim_vert_base: u32 = 0;
 
             for prim in mesh.primitives() {
                 if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -261,10 +360,36 @@ fn load_gltf(path: &Path, file_name: String) -> Result<RawScene, String> {
                     None => (0..positions.len() as u32).collect(),
                 };
 
-                let mat_name = prim
-                    .material()
-                    .name()
-                    .unwrap_or("Default");
+                for (target_idx, (pos_opt, _, _)) in reader.read_morph_targets().enumerate() {
+                    while blendshapes.len() <= target_idx {
+                        let idx = blendshapes.len();
+                        let name = target_names
+                            .get(idx)
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Shape_{}", idx + 1));
+                        let dw = default_weights.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                        blendshapes.push(RawBlendShape {
+                            name,
+                            default_weight: dw,
+                            deltas: HashMap::new(),
+                        });
+                    }
+                    if let Some(pos_deltas) = pos_opt {
+                        let bs = &mut blendshapes[target_idx];
+                        for (local_idx, raw_d) in pos_deltas.enumerate() {
+                            if local_idx >= positions.len() {
+                                break;
+                            }
+                            let d = mat4_transform_dir(&world_xf, raw_d);
+                            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-12 {
+                                bs.deltas.insert(prim_vert_base + local_idx as u32, d);
+                            }
+                        }
+                    }
+                }
+
+                let mat_name = prim.material().name().unwrap_or("Default");
                 let mat_id = mat_reg.get_or_insert(mat_name);
                 let bucket = parts_by_mat.entry(mat_id).or_default();
 
@@ -286,10 +411,13 @@ fn load_gltf(path: &Path, file_name: String) -> Result<RawScene, String> {
                             .as_ref()
                             .and_then(|us| us.get(idx).copied())
                             .unwrap_or([0.0, 0.0]),
+                        src_vertex_index: prim_vert_base + idx as u32,
                     };
 
                     bucket.push([make_v(i0), make_v(i1), make_v(i2)]);
                 }
+
+                prim_vert_base = prim_vert_base.saturating_add(positions.len() as u32);
             }
 
             if !parts_by_mat.is_empty() {
@@ -310,10 +438,13 @@ fn load_gltf(path: &Path, file_name: String) -> Result<RawScene, String> {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format!("Object_{}", *next_obj_id + 1));
 
+                blendshapes.retain(|bs| !bs.deltas.is_empty());
+
                 objects.push(RawObject {
                     id: *next_obj_id,
                     name: obj_name,
                     parts,
+                    blendshapes,
                 });
                 *next_obj_id += 1;
             }
@@ -416,6 +547,7 @@ fn load_obj(path: &Path, file_name: String) -> Result<RawScene, String> {
                 } else {
                     [0.0, 0.0]
                 },
+                src_vertex_index: i as u32,
             };
             triangles.push([make_v(i0), make_v(i1), make_v(i2)]);
         }
@@ -440,6 +572,7 @@ fn load_obj(path: &Path, file_name: String) -> Result<RawScene, String> {
                 material_id: mat_id,
                 triangles,
             }],
+            blendshapes: Vec::new(),
         });
     }
 

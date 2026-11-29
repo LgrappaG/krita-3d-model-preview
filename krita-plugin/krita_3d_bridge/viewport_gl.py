@@ -1,40 +1,61 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""PyQt5/PyQt6 QOpenGLWidget 3D viewport compatible with ANGLE (OpenGL ES) and Desktop GL."""
+"""Optimized PyQt5/PyQt6 QOpenGLWidget 3D viewport with render scale, MSAA, and sparse blendshapes."""
 
+from array import array
 import ctypes
 import math
 import os
 import struct
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
 
 from .gl_backend import (
     GL_BACK,
     GL_BLEND,
+    GL_CLAMP_TO_EDGE,
     GL_COLOR_BUFFER_BIT,
     GL_CULL_FACE,
     GL_DEPTH_BUFFER_BIT,
     GL_DEPTH_TEST,
+    GL_FRAMEBUFFER,
     GL_LEQUAL,
+    GL_LINEAR,
     GL_LINES,
     GL_ONE_MINUS_SRC_ALPHA,
     GL_POLYGON_OFFSET_FILL,
+    GL_REPEAT,
+    GL_RGBA,
     GL_SRC_ALPHA,
     GL_TEXTURE0,
     GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MIN_FILTER,
+    GL_TEXTURE_WRAP_S,
+    GL_TEXTURE_WRAP_T,
     GL_TRIANGLES,
+    GL_UNPACK_ALIGNMENT,
+    GL_UNSIGNED_BYTE,
     GL_UNSIGNED_SHORT,
     GLDrawBackend,
     create_gl_backend,
 )
-from .mesh_data import SUPPORTED_MODEL_EXTS, SceneData, build_wireframe_indices_u16
+from .mesh_data import (
+    SUPPORTED_MODEL_EXTS,
+    SceneData,
+    apply_sparse_blendshapes,
+    build_wireframe_indices_u16,
+    compute_viewport_target_size,
+    unpack_morph_delta_entries,
+)
 from .qt_compat import (
+    FBO_COMBINED_DEPTH_STENCIL,
     GL_BUFFER_INDEX,
     GL_BUFFER_VERTEX,
     GL_FRAGMENT_SHADER,
     GL_TEX_LINEAR,
     GL_TEX_LINEAR_MIPMAP,
     GL_TEX_REPEAT,
+    GL_USAGE_DYNAMIC_DRAW,
     GL_USAGE_STATIC_DRAW,
     GL_VERTEX_SHADER,
     LEFT_BUTTON,
@@ -43,10 +64,13 @@ from .qt_compat import (
     QMatrix4x4,
     QOpenGLBuffer,
     QOpenGLContext,
+    QOpenGLFramebufferObject,
+    QOpenGLFramebufferObjectFormat,
     QOpenGLShaderProgram,
     QOpenGLTexture,
     QOpenGLWidget,
     QPoint,
+    QSurfaceFormat,
     QVector3D,
     RIGHT_BUTTON,
     SHIFT_MODIFIER,
@@ -82,6 +106,7 @@ precision mediump float;
 
 uniform sampler2D u_tex;
 uniform float u_hasTex;
+uniform float u_swizzleBgra;
 uniform float u_alphaClip;
 uniform int u_shadeMode;
 uniform vec3 u_viewDir;
@@ -90,7 +115,8 @@ varying vec3 v_normal;
 varying vec2 v_uv;
 
 void main() {
-    vec4 base = (u_hasTex > 0.5) ? texture2D(u_tex, v_uv) : vec4(0.76, 0.78, 0.82, 1.0);
+    vec4 rawTex = (u_hasTex > 0.5) ? texture2D(u_tex, v_uv) : vec4(0.76, 0.78, 0.82, 1.0);
+    vec4 base = (u_hasTex > 0.5 && u_swizzleBgra > 0.5) ? rawTex.bgra : rawTex;
     if (u_alphaClip > 0.5 && base.a < 0.5) {
         discard;
     }
@@ -102,7 +128,6 @@ void main() {
 
     vec3 finalRgb = base.rgb;
     if (u_shadeMode == 1) {
-        // Stylized Lit: hemisphere + warm key + cool fill
         vec3 keyDir = normalize(vec3(0.55, 0.8, 0.6));
         vec3 fillDir = normalize(vec3(-0.6, 0.3, -0.5));
         float keyL = max(dot(n, keyDir), 0.0);
@@ -113,7 +138,6 @@ void main() {
                    + vec3(0.22, 0.28, 0.38) * fillL;
         finalRgb = base.rgb * clamp(light + vec3(0.22), 0.0, 1.35);
     } else if (u_shadeMode == 2) {
-        // Clay / Rim shade
         vec3 keyDir = normalize(vec3(-0.35, 0.55, 0.75));
         float ndotl = max(dot(n, keyDir), 0.0);
         float ndotv = max(dot(n, normalize(u_viewDir)), 0.0);
@@ -144,6 +168,27 @@ void main() {
 }
 """
 
+QUAD_VERTEX_SHADER = """
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"""
+
+QUAD_FRAGMENT_SHADER = """
+#ifdef GL_ES
+precision mediump float;
+#endif
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    gl_FragColor = texture2D(u_tex, v_uv);
+}
+"""
+
 
 @dataclass
 class _ChunkGL:
@@ -152,8 +197,13 @@ class _ChunkGL:
     vbo: QOpenGLBuffer
     ibo: QOpenGLBuffer
     tri_index_bytes: bytes
+    wire_index_bytes: bytes
     wire_ibo: Optional[QOpenGLBuffer] = None
     wire_index_count: int = 0
+    base_floats: Optional[array] = None
+    work_floats: Optional[array] = None
+    dirty_indices: Set[int] = field(default_factory=set)
+    morph_map: Dict[int, List[Tuple[int, float, float, float]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -163,6 +213,7 @@ class _ObjectGL:
     visible: bool
     removed: bool
     chunks: List[_ChunkGL]
+    blendshape_weights: Dict[int, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -171,33 +222,70 @@ class _MaterialFlags:
     alpha_clip: bool = False
 
 
+@dataclass
+class _RawTextureGL:
+    tex_id: int
+    width: int
+    height: int
+    is_bgra: bool
+
+
+@dataclass
+class ViewportSnapshot:
+    yaw_deg: float
+    pitch_deg: float
+    distance: float
+    target: QVector3D
+    shade_mode: int
+    show_wire: bool
+    show_grid: bool
+    viewport_res_mode: str
+    object_visibility: Dict[int, bool]
+    object_removed: Dict[int, bool]
+    material_flags: Dict[int, Tuple[bool, bool]]
+    blendshape_weights: Dict[int, Dict[int, float]]
+
+
 class ViewportGLWidget(QOpenGLWidget):
     modelDropped = pyqtSignal(str)
     glError = pyqtSignal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, msaa_samples: int = 0) -> None:
         super().__init__(parent)
+        if msaa_samples > 0:
+            fmt = QSurfaceFormat(self.format())
+            fmt.setSamples(msaa_samples)
+            self.setFormat(fmt)
+
         self.setAcceptDrops(True)
         self.setMinimumHeight(200)
 
         self._gl: Optional[GLDrawBackend] = None
         self._mesh_prog: Optional[QOpenGLShaderProgram] = None
         self._line_prog: Optional[QOpenGLShaderProgram] = None
+        self._quad_prog: Optional[QOpenGLShaderProgram] = None
+        self._quad_vbo: Optional[QOpenGLBuffer] = None
+        self._quad_ibo: Optional[QOpenGLBuffer] = None
         self._grid_vbo: Optional[QOpenGLBuffer] = None
         self._grid_ibo: Optional[QOpenGLBuffer] = None
         self._grid_vertex_count = 0
+        self._scale_fbo: Optional[QOpenGLFramebufferObject] = None
         self._gl_ready = False
 
         self._objects: List[_ObjectGL] = []
+        self._sorted_chunks: List[Tuple[_ObjectGL, _ChunkGL]] = []
         self._pending_scene: Optional[SceneData] = None
+        self._pending_snapshot: Optional[ViewportSnapshot] = None
         self._textures: Dict[int, QOpenGLTexture] = {}
+        self._raw_textures: Dict[int, _RawTextureGL] = {}
         self._pending_images: Dict[int, Optional[QImage]] = {}
         self._material_flags: Dict[int, _MaterialFlags] = {}
 
-        # View & display state
+        # View & performance state
         self._shade_mode = 0  # 0=unlit, 1=lit, 2=clay
         self._show_wire = False
         self._show_grid = True
+        self._viewport_res_mode = "native"
 
         # Orbit camera
         self._yaw_deg = 25.0
@@ -219,11 +307,65 @@ class ViewportGLWidget(QOpenGLWidget):
         self._show_grid = enabled
         self.update()
 
+    def set_viewport_res_mode(self, mode: str) -> None:
+        self._viewport_res_mode = mode
+        self.update()
+
     def reset_camera(self) -> None:
         self._yaw_deg = 25.0
         self._pitch_deg = 16.0
         self._distance = 3.2
         self._target = QVector3D(0.0, 0.9, 0.0)
+        self.update()
+
+    def export_snapshot(self) -> ViewportSnapshot:
+        return ViewportSnapshot(
+            yaw_deg=self._yaw_deg,
+            pitch_deg=self._pitch_deg,
+            distance=self._distance,
+            target=QVector3D(self._target),
+            shade_mode=self._shade_mode,
+            show_wire=self._show_wire,
+            show_grid=self._show_grid,
+            viewport_res_mode=self._viewport_res_mode,
+            object_visibility={o.id: o.visible for o in self._objects},
+            object_removed={o.id: o.removed for o in self._objects},
+            material_flags={
+                mid: (f.double_sided, f.alpha_clip)
+                for mid, f in self._material_flags.items()
+            },
+            blendshape_weights={
+                o.id: dict(o.blendshape_weights) for o in self._objects if o.blendshape_weights
+            },
+        )
+
+    def restore_snapshot(self, snap: ViewportSnapshot) -> None:
+        self._yaw_deg = snap.yaw_deg
+        self._pitch_deg = snap.pitch_deg
+        self._distance = snap.distance
+        self._target = QVector3D(snap.target)
+        self._shade_mode = snap.shade_mode
+        self._show_wire = snap.show_wire
+        self._show_grid = snap.show_grid
+        self._viewport_res_mode = snap.viewport_res_mode
+
+        if not self._gl_ready:
+            self._pending_snapshot = snap
+            return
+
+        for mid, (ds, ac) in snap.material_flags.items():
+            self._material_flags[mid] = _MaterialFlags(double_sided=ds, alpha_clip=ac)
+
+        for obj in self._objects:
+            if obj.id in snap.object_visibility:
+                obj.visible = snap.object_visibility[obj.id]
+            if obj.id in snap.object_removed:
+                obj.removed = snap.object_removed[obj.id]
+            weights = snap.blendshape_weights.get(obj.id)
+            if weights:
+                obj.blendshape_weights = dict(weights)
+                self._apply_object_blendshapes(obj)
+
         self.update()
 
     def set_scene(self, scene: SceneData) -> None:
@@ -290,10 +432,137 @@ class ViewportGLWidget(QOpenGLWidget):
 
         self.makeCurrent()
         try:
+            self._delete_raw_texture_gl(mat_id)
             self._upload_material_texture_gl(mat_id, image)
         finally:
             self.doneCurrent()
         self.update()
+
+    def update_material_rect(
+        self,
+        mat_id: int,
+        tex_w: int,
+        tex_h: int,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        raw_bytes: bytes,
+        is_bgra: bool = True,
+        redraw: bool = False,
+    ) -> None:
+        if (
+            not self._gl_ready
+            or self._gl is None
+            or tex_w <= 0
+            or tex_h <= 0
+            or w <= 0
+            or h <= 0
+        ):
+            return
+        gl = self._gl
+        self.makeCurrent()
+        try:
+            raw_tex = self._raw_textures.get(mat_id)
+            if raw_tex is None or raw_tex.width != tex_w or raw_tex.height != tex_h:
+                old_qtex = self._textures.pop(mat_id, None)
+                if old_qtex is not None:
+                    old_qtex.destroy()
+                self._delete_raw_texture_gl(mat_id)
+
+                tid = ctypes.c_uint(0)
+                gl.glGenTextures(1, ctypes.byref(tid))
+                tex_id = int(tid.value)
+                gl.glBindTexture(GL_TEXTURE_2D, tex_id)
+                gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+                is_pot = (tex_w & (tex_w - 1)) == 0 and (tex_h & (tex_h - 1)) == 0
+                wrap = GL_REPEAT if is_pot else GL_CLAMP_TO_EDGE
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap)
+                gl.glTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA,
+                    tex_w,
+                    tex_h,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    None,
+                )
+                raw_tex = _RawTextureGL(
+                    tex_id=tex_id, width=tex_w, height=tex_h, is_bgra=is_bgra
+                )
+                self._raw_textures[mat_id] = raw_tex
+            else:
+                raw_tex.is_bgra = is_bgra
+                gl.glBindTexture(GL_TEXTURE_2D, raw_tex.tex_id)
+                gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+
+            gl.glTexSubImage2D(
+                GL_TEXTURE_2D,
+                0,
+                x,
+                y,
+                w,
+                h,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                raw_bytes,
+            )
+            gl.glBindTexture(GL_TEXTURE_2D, 0)
+        finally:
+            self.doneCurrent()
+
+        if redraw:
+            self.update()
+
+    def set_blendshape_weight(self, obj_id: int, bs_index: int, weight: float) -> None:
+        for obj in self._objects:
+            if obj.id == obj_id:
+                if abs(weight) <= 1e-6:
+                    obj.blendshape_weights.pop(bs_index, None)
+                else:
+                    obj.blendshape_weights[bs_index] = max(0.0, min(1.0, float(weight)))
+                self._apply_object_blendshapes(obj)
+                self.update()
+                return
+
+    def reset_object_blendshapes(self, obj_id: int) -> None:
+        for obj in self._objects:
+            if obj.id == obj_id:
+                obj.blendshape_weights.clear()
+                self._apply_object_blendshapes(obj)
+                self.update()
+                return
+
+    def _apply_object_blendshapes(self, obj: _ObjectGL) -> None:
+        if not self._gl_ready:
+            return
+        self.makeCurrent()
+        try:
+            for ch in obj.chunks:
+                if ch.base_floats is None or ch.work_floats is None:
+                    continue
+                if not ch.dirty_indices and not any(
+                    bs_idx in ch.morph_map for bs_idx in obj.blendshape_weights
+                ):
+                    continue
+                apply_sparse_blendshapes(
+                    ch.base_floats,
+                    ch.work_floats,
+                    ch.dirty_indices,
+                    ch.morph_map,
+                    obj.blendshape_weights,
+                )
+                raw = ch.work_floats.tobytes()
+                ch.vbo.bind()
+                ch.vbo.write(0, raw, len(raw))
+                ch.vbo.release()
+        finally:
+            self.doneCurrent()
 
     def cleanup_gl(self) -> None:
         if not self._gl_ready:
@@ -301,14 +570,18 @@ class ViewportGLWidget(QOpenGLWidget):
         self.makeCurrent()
         try:
             self._dispose_scene_gl()
-            if self._grid_vbo is not None:
-                self._grid_vbo.destroy()
-                self._grid_vbo = None
-            if self._grid_ibo is not None:
-                self._grid_ibo.destroy()
-                self._grid_ibo = None
+            if self._scale_fbo is not None:
+                self._scale_fbo = None
+            for buf in (self._grid_vbo, self._grid_ibo, self._quad_vbo, self._quad_ibo):
+                if buf is not None:
+                    buf.destroy()
+            self._grid_vbo = None
+            self._grid_ibo = None
+            self._quad_vbo = None
+            self._quad_ibo = None
             self._mesh_prog = None
             self._line_prog = None
+            self._quad_prog = None
         finally:
             self.doneCurrent()
         self._gl_ready = False
@@ -350,15 +623,35 @@ class ViewportGLWidget(QOpenGLWidget):
             self.glError.emit(f"Line shader link error: {line_prog.log()}")
             return
 
+        quad_prog = QOpenGLShaderProgram(self)
+        if not quad_prog.addShaderFromSourceCode(GL_VERTEX_SHADER, QUAD_VERTEX_SHADER):
+            self.glError.emit(f"Quad vertex shader error: {quad_prog.log()}")
+            return
+        if not quad_prog.addShaderFromSourceCode(GL_FRAGMENT_SHADER, QUAD_FRAGMENT_SHADER):
+            self.glError.emit(f"Quad fragment shader error: {quad_prog.log()}")
+            return
+        quad_prog.bindAttributeLocation("a_pos", 0)
+        quad_prog.bindAttributeLocation("a_uv", 1)
+        if not quad_prog.link():
+            self.glError.emit(f"Quad shader link error: {quad_prog.log()}")
+            return
+
         self._mesh_prog = mesh_prog
         self._line_prog = line_prog
+        self._quad_prog = quad_prog
         self._init_grid_vbo()
+        self._init_quad_vbo()
         self._gl_ready = True
 
         if self._pending_scene is not None:
             scene = self._pending_scene
             self._pending_scene = None
             self._upload_scene_gl(scene)
+
+        if self._pending_snapshot is not None:
+            snap = self._pending_snapshot
+            self._pending_snapshot = None
+            self.restore_snapshot(snap)
 
         if self._pending_images:
             pending = dict(self._pending_images)
@@ -377,12 +670,45 @@ class ViewportGLWidget(QOpenGLWidget):
         if gl is None or self._mesh_prog is None or self._line_prog is None:
             return
 
+        dpr = self.devicePixelRatioF()
+        full_w = max(1, int(self.width() * dpr))
+        full_h = max(1, int(self.height() * dpr))
+
+        sw, sh = compute_viewport_target_size(full_w, full_h, self._viewport_res_mode)
+        use_fbo = (sw != full_w or sh != full_h) and self._quad_prog is not None
+        if use_fbo:
+            if (
+                self._scale_fbo is None
+                or self._scale_fbo.width() != sw
+                or self._scale_fbo.height() != sh
+            ):
+                fmt = QOpenGLFramebufferObjectFormat()
+                fmt.setAttachment(FBO_COMBINED_DEPTH_STENCIL)
+                self._scale_fbo = QOpenGLFramebufferObject(sw, sh, fmt)
+
+            if self._scale_fbo.isValid():
+                self._scale_fbo.bind()
+                gl.glViewport(0, 0, sw, sh)
+                self._render_scene_pass(gl, sw, sh)
+                self._scale_fbo.release()
+
+                # Restore QOpenGLWidget's own default FBO before blitting the scaled texture.
+                if gl.glBindFramebuffer is not None:
+                    gl.glBindFramebuffer(GL_FRAMEBUFFER, self.defaultFramebufferObject())
+                gl.glViewport(0, 0, full_w, full_h)
+                self._blit_fbo_quad(gl, self._scale_fbo.texture())
+                return
+
+        gl.glViewport(0, 0, full_w, full_h)
+        self._render_scene_pass(gl, full_w, full_h)
+
+    def _render_scene_pass(self, gl: GLDrawBackend, vp_w: int, vp_h: int) -> None:
         gl.glClearColor(0.11, 0.12, 0.15, 1.0)
         gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         gl.glEnable(GL_DEPTH_TEST)
         gl.glDepthFunc(GL_LEQUAL)
 
-        aspect = max(1, self.width()) / float(max(1, self.height()))
+        aspect = max(1, vp_w) / float(max(1, vp_h))
         proj = QMatrix4x4()
         proj.perspective(42.0, aspect, 0.05, 80.0)
 
@@ -402,25 +728,31 @@ class ViewportGLWidget(QOpenGLWidget):
         if self._show_grid and self._grid_vbo is not None:
             self._draw_grid(gl, mvp)
 
-        if not self._objects:
+        if not self._sorted_chunks:
             return
 
-        gl.glEnable(GL_BLEND)
-        gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        # Solid/alpha-clip pass: disable GL_BLEND to avoid blending overhead on opaque meshes.
+        gl.glDisable(GL_BLEND)
 
         prog = self._mesh_prog
+        assert prog is not None
         prog.bind()
         prog.setUniformValue("u_mvp", mvp)
         prog.setUniformValue("u_normalMat", normal_mat)
         prog.setUniformValue("u_shadeMode", self._shade_mode)
         prog.setUniformValue("u_viewDir", view_dir)
         prog.setUniformValue("u_tex", 0)
+        prog.enableAttributeArray(0)
+        prog.enableAttributeArray(1)
+        prog.enableAttributeArray(2)
 
-        for obj in self._objects:
+        prev_mat_id = -1
+        for obj, ch in self._sorted_chunks:
             if obj.removed or not obj.visible:
                 continue
 
-            for ch in obj.chunks:
+            if ch.material_id != prev_mat_id:
+                prev_mat_id = ch.material_id
                 flags = self._material_flags.get(ch.material_id, _MaterialFlags())
                 if flags.double_sided:
                     gl.glDisable(GL_CULL_FACE)
@@ -428,43 +760,74 @@ class ViewportGLWidget(QOpenGLWidget):
                     gl.glEnable(GL_CULL_FACE)
                     gl.glCullFace(GL_BACK)
 
-                tex = self._textures.get(ch.material_id)
-                if tex is not None:
+                raw_tex = self._raw_textures.get(ch.material_id)
+                if raw_tex is not None:
                     if gl.glActiveTexture is not None:
                         gl.glActiveTexture(GL_TEXTURE0)
-                    gl.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+                    gl.glBindTexture(GL_TEXTURE_2D, raw_tex.tex_id)
                     prog.setUniformValue("u_hasTex", 1.0)
+                    prog.setUniformValue("u_swizzleBgra", 1.0 if raw_tex.is_bgra else 0.0)
                 else:
-                    gl.glBindTexture(GL_TEXTURE_2D, 0)
-                    prog.setUniformValue("u_hasTex", 0.0)
+                    tex = self._textures.get(ch.material_id)
+                    if tex is not None:
+                        if gl.glActiveTexture is not None:
+                            gl.glActiveTexture(GL_TEXTURE0)
+                        gl.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+                        prog.setUniformValue("u_hasTex", 1.0)
+                        prog.setUniformValue("u_swizzleBgra", 0.0)
+                    else:
+                        gl.glBindTexture(GL_TEXTURE_2D, 0)
+                        prog.setUniformValue("u_hasTex", 0.0)
+                        prog.setUniformValue("u_swizzleBgra", 0.0)
 
                 prog.setUniformValue("u_alphaClip", 1.0 if flags.alpha_clip else 0.0)
 
-                ch.vbo.bind()
-                ch.ibo.bind()
-                prog.enableAttributeArray(0)
-                prog.enableAttributeArray(1)
-                prog.enableAttributeArray(2)
-                prog.setAttributeBuffer(0, GL_FLOAT, 0, 3, VERTEX_STRIDE)
-                prog.setAttributeBuffer(1, GL_FLOAT, 12, 3, VERTEX_STRIDE)
-                prog.setAttributeBuffer(2, GL_FLOAT, 24, 2, VERTEX_STRIDE)
+            ch.vbo.bind()
+            ch.ibo.bind()
+            prog.setAttributeBuffer(0, GL_FLOAT, 0, 3, VERTEX_STRIDE)
+            prog.setAttributeBuffer(1, GL_FLOAT, 12, 3, VERTEX_STRIDE)
+            prog.setAttributeBuffer(2, GL_FLOAT, 24, 2, VERTEX_STRIDE)
+            gl.glDrawElements(GL_TRIANGLES, ch.index_count, GL_UNSIGNED_SHORT, None)
+            ch.ibo.release()
+            ch.vbo.release()
 
-                gl.glDrawElements(GL_TRIANGLES, ch.index_count, GL_UNSIGNED_SHORT, None)
-
-                prog.disableAttributeArray(0)
-                prog.disableAttributeArray(1)
-                prog.disableAttributeArray(2)
-                ch.ibo.release()
-                ch.vbo.release()
-
+        prog.disableAttributeArray(0)
+        prog.disableAttributeArray(1)
+        prog.disableAttributeArray(2)
         prog.release()
-        gl.glDisable(GL_BLEND)
 
         if self._show_wire:
             self._draw_wireframe(gl, mvp)
 
+    def _blit_fbo_quad(self, gl: GLDrawBackend, tex_id: int) -> None:
+        if self._quad_prog is None or self._quad_vbo is None or self._quad_ibo is None:
+            return
+        gl.glDisable(GL_DEPTH_TEST)
+        gl.glDisable(GL_CULL_FACE)
+        gl.glDisable(GL_BLEND)
+
+        prog = self._quad_prog
+        prog.bind()
+        if gl.glActiveTexture is not None:
+            gl.glActiveTexture(GL_TEXTURE0)
+        gl.glBindTexture(GL_TEXTURE_2D, tex_id)
+        prog.setUniformValue("u_tex", 0)
+
+        self._quad_vbo.bind()
+        self._quad_ibo.bind()
+        prog.enableAttributeArray(0)
+        prog.enableAttributeArray(1)
+        prog.setAttributeBuffer(0, GL_FLOAT, 0, 2, 16)
+        prog.setAttributeBuffer(1, GL_FLOAT, 8, 2, 16)
+        gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, None)
+        prog.disableAttributeArray(0)
+        prog.disableAttributeArray(1)
+        self._quad_ibo.release()
+        self._quad_vbo.release()
+        prog.release()
+
     def _draw_grid(self, gl: GLDrawBackend, mvp: QMatrix4x4) -> None:
-        if self._line_prog is None or self._grid_vbo is None:
+        if self._line_prog is None or self._grid_vbo is None or self._grid_ibo is None:
             return
         gl.glDisable(GL_CULL_FACE)
         prog = self._line_prog
@@ -472,15 +835,12 @@ class ViewportGLWidget(QOpenGLWidget):
         prog.setUniformValue("u_mvp", mvp)
         prog.setUniformValue("u_color", 0.25, 0.28, 0.34, 1.0)
         self._grid_vbo.bind()
+        self._grid_ibo.bind()
         prog.enableAttributeArray(0)
         prog.setAttributeBuffer(0, GL_FLOAT, 0, 3, 12)
-        # Draw via glDrawArrays? Use a small u16 index buffer on grid or glDrawElements!
-        # Since gl_backend only binds glDrawElements, grid uses an index buffer created in _init_grid_vbo.
-        if self._grid_ibo is not None:
-            self._grid_ibo.bind()
-            gl.glDrawElements(GL_LINES, self._grid_vertex_count, GL_UNSIGNED_SHORT, None)
-            self._grid_ibo.release()
+        gl.glDrawElements(GL_LINES, self._grid_vertex_count, GL_UNSIGNED_SHORT, None)
         prog.disableAttributeArray(0)
+        self._grid_ibo.release()
         self._grid_vbo.release()
         prog.release()
 
@@ -496,34 +856,37 @@ class ViewportGLWidget(QOpenGLWidget):
         prog.bind()
         prog.setUniformValue("u_mvp", mvp)
         prog.setUniformValue("u_color", 0.22, 0.74, 0.97, 0.35)
+        prog.enableAttributeArray(0)
 
-        for obj in self._objects:
+        for obj, ch in self._sorted_chunks:
             if obj.removed or not obj.visible:
                 continue
-            for ch in obj.chunks:
-                if ch.wire_ibo is None:
-                    wire_bytes = build_wireframe_indices_u16(ch.tri_index_bytes)
-                    w_ibo = QOpenGLBuffer(GL_BUFFER_INDEX)
-                    w_ibo.create()
-                    w_ibo.bind()
-                    w_ibo.setUsagePattern(GL_USAGE_STATIC_DRAW)
-                    w_ibo.allocate(wire_bytes, len(wire_bytes))
-                    w_ibo.release()
-                    ch.wire_ibo = w_ibo
-                    ch.wire_index_count = len(wire_bytes) // 2
+            if ch.wire_ibo is None:
+                wire_bytes = (
+                    ch.wire_index_bytes
+                    if ch.wire_index_bytes
+                    else build_wireframe_indices_u16(ch.tri_index_bytes)
+                )
+                w_ibo = QOpenGLBuffer(GL_BUFFER_INDEX)
+                w_ibo.create()
+                w_ibo.bind()
+                w_ibo.setUsagePattern(GL_USAGE_STATIC_DRAW)
+                w_ibo.allocate(wire_bytes, len(wire_bytes))
+                w_ibo.release()
+                ch.wire_ibo = w_ibo
+                ch.wire_index_count = len(wire_bytes) // 2
 
-                if ch.wire_index_count <= 0:
-                    continue
+            if ch.wire_index_count <= 0:
+                continue
 
-                ch.vbo.bind()
-                ch.wire_ibo.bind()
-                prog.enableAttributeArray(0)
-                prog.setAttributeBuffer(0, GL_FLOAT, 0, 3, VERTEX_STRIDE)
-                gl.glDrawElements(GL_LINES, ch.wire_index_count, GL_UNSIGNED_SHORT, None)
-                prog.disableAttributeArray(0)
-                ch.wire_ibo.release()
-                ch.vbo.release()
+            ch.vbo.bind()
+            ch.wire_ibo.bind()
+            prog.setAttributeBuffer(0, GL_FLOAT, 0, 3, VERTEX_STRIDE)
+            gl.glDrawElements(GL_LINES, ch.wire_index_count, GL_UNSIGNED_SHORT, None)
+            ch.wire_ibo.release()
+            ch.vbo.release()
 
+        prog.disableAttributeArray(0)
         prog.release()
         gl.glDisable(GL_POLYGON_OFFSET_FILL)
         gl.glDisable(GL_BLEND)
@@ -537,12 +900,10 @@ class ViewportGLWidget(QOpenGLWidget):
         idx = 0
         for i in range(count + 1):
             coord = -half + i * step
-            # X line
             verts.extend(struct.pack("<fff", -half, 0.0, coord))
             verts.extend(struct.pack("<fff", half, 0.0, coord))
             indices.extend(struct.pack("<HH", idx, idx + 1))
             idx += 2
-            # Z line
             verts.extend(struct.pack("<fff", coord, 0.0, -half))
             verts.extend(struct.pack("<fff", coord, 0.0, half))
             indices.extend(struct.pack("<HH", idx, idx + 1))
@@ -566,16 +927,72 @@ class ViewportGLWidget(QOpenGLWidget):
         self._grid_ibo = ibo
         self._grid_vertex_count = idx
 
+    def _init_quad_vbo(self) -> None:
+        verts = struct.pack(
+            "<16f",
+            -1.0, -1.0, 0.0, 0.0,
+             1.0, -1.0, 1.0, 0.0,
+             1.0,  1.0, 1.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        )
+        indices = struct.pack("<6H", 0, 1, 2, 0, 2, 3)
+
+        vbo = QOpenGLBuffer(GL_BUFFER_VERTEX)
+        vbo.create()
+        vbo.bind()
+        vbo.setUsagePattern(GL_USAGE_STATIC_DRAW)
+        vbo.allocate(verts, len(verts))
+        vbo.release()
+
+        ibo = QOpenGLBuffer(GL_BUFFER_INDEX)
+        ibo.create()
+        ibo.bind()
+        ibo.setUsagePattern(GL_USAGE_STATIC_DRAW)
+        ibo.allocate(indices, len(indices))
+        ibo.release()
+
+        self._quad_vbo = vbo
+        self._quad_ibo = ibo
+
     def _upload_scene_gl(self, scene: SceneData) -> None:
         uploaded_objs: List[_ObjectGL] = []
+        all_chunks: List[Tuple[_ObjectGL, _ChunkGL]] = []
+
         for obj in scene.objects:
             chunks_gl: List[_ChunkGL] = []
+            default_weights: Dict[int, float] = {
+                bs.index: bs.default_weight
+                for bs in obj.blendshapes
+                if abs(bs.default_weight) > 1e-6
+            }
+
             for ch in obj.chunks:
+                has_morphs = len(ch.morph_deltas) > 0
+                base_floats: Optional[array] = None
+                work_floats: Optional[array] = None
+                dirty_indices: Set[int] = set()
+                morph_map: Dict[int, List[Tuple[int, float, float, float]]] = {}
+
+                if has_morphs:
+                    base_floats = array("f")
+                    base_floats.frombytes(ch.vertex_bytes)
+                    work_floats = array("f")
+                    work_floats.frombytes(ch.vertex_bytes)
+                    for md in ch.morph_deltas:
+                        morph_map[md.blendshape_index] = unpack_morph_delta_entries(md.delta_bytes)
+                    if default_weights:
+                        apply_sparse_blendshapes(
+                            base_floats, work_floats, dirty_indices, morph_map, default_weights
+                        )
+                    init_vbo_bytes = work_floats.tobytes()
+                else:
+                    init_vbo_bytes = ch.vertex_bytes
+
                 vbo = QOpenGLBuffer(GL_BUFFER_VERTEX)
                 vbo.create()
                 vbo.bind()
-                vbo.setUsagePattern(GL_USAGE_STATIC_DRAW)
-                vbo.allocate(ch.vertex_bytes, len(ch.vertex_bytes))
+                vbo.setUsagePattern(GL_USAGE_DYNAMIC_DRAW if has_morphs else GL_USAGE_STATIC_DRAW)
+                vbo.allocate(init_vbo_bytes, len(init_vbo_bytes))
                 vbo.release()
 
                 ibo = QOpenGLBuffer(GL_BUFFER_INDEX)
@@ -585,6 +1002,17 @@ class ViewportGLWidget(QOpenGLWidget):
                 ibo.allocate(ch.index_bytes, len(ch.index_bytes))
                 ibo.release()
 
+                wire_ibo: Optional[QOpenGLBuffer] = None
+                wire_cnt = 0
+                if ch.wire_index_bytes:
+                    wire_ibo = QOpenGLBuffer(GL_BUFFER_INDEX)
+                    wire_ibo.create()
+                    wire_ibo.bind()
+                    wire_ibo.setUsagePattern(GL_USAGE_STATIC_DRAW)
+                    wire_ibo.allocate(ch.wire_index_bytes, len(ch.wire_index_bytes))
+                    wire_ibo.release()
+                    wire_cnt = len(ch.wire_index_bytes) // 2
+
                 chunks_gl.append(
                     _ChunkGL(
                         material_id=ch.material_id,
@@ -592,18 +1020,32 @@ class ViewportGLWidget(QOpenGLWidget):
                         vbo=vbo,
                         ibo=ibo,
                         tri_index_bytes=ch.index_bytes,
+                        wire_index_bytes=ch.wire_index_bytes,
+                        wire_ibo=wire_ibo,
+                        wire_index_count=wire_cnt,
+                        base_floats=base_floats,
+                        work_floats=work_floats,
+                        dirty_indices=dirty_indices,
+                        morph_map=morph_map,
                     )
                 )
-            uploaded_objs.append(
-                _ObjectGL(
-                    id=obj.id,
-                    name=obj.name,
-                    visible=True,
-                    removed=False,
-                    chunks=chunks_gl,
-                )
+
+            obj_gl = _ObjectGL(
+                id=obj.id,
+                name=obj.name,
+                visible=True,
+                removed=False,
+                chunks=chunks_gl,
+                blendshape_weights=default_weights,
             )
+            uploaded_objs.append(obj_gl)
+            for ch_gl in chunks_gl:
+                all_chunks.append((obj_gl, ch_gl))
+
+        # Sort draw order by material_id to minimize GL texture & cull state switches.
+        all_chunks.sort(key=lambda pair: pair[1].material_id)
         self._objects = uploaded_objs
+        self._sorted_chunks = all_chunks
 
     def _upload_material_texture_gl(self, mat_id: int, image: Optional[QImage]) -> None:
         old = self._textures.pop(mat_id, None)
@@ -617,10 +1059,21 @@ class ViewportGLWidget(QOpenGLWidget):
         tex.setWrapMode(GL_TEX_REPEAT)
         self._textures[mat_id] = tex
 
+    def _delete_raw_texture_gl(self, mat_id: int) -> None:
+        raw_tex = self._raw_textures.pop(mat_id, None)
+        if raw_tex is not None and self._gl is not None:
+            arr = (ctypes.c_uint * 1)(raw_tex.tex_id)
+            self._gl.glDeleteTextures(1, arr)
+
     def _dispose_scene_gl(self) -> None:
         for tex in self._textures.values():
             tex.destroy()
         self._textures.clear()
+        if self._raw_textures and self._gl is not None:
+            ids = [t.tex_id for t in self._raw_textures.values()]
+            arr = (ctypes.c_uint * len(ids))(*ids)
+            self._gl.glDeleteTextures(len(ids), arr)
+        self._raw_textures.clear()
         for obj in self._objects:
             for ch in obj.chunks:
                 ch.vbo.destroy()
@@ -628,6 +1081,7 @@ class ViewportGLWidget(QOpenGLWidget):
                 if ch.wire_ibo is not None:
                     ch.wire_ibo.destroy()
         self._objects.clear()
+        self._sorted_chunks.clear()
 
     # --- Orbit / Pan / Zoom & Drag-and-Drop ---
 
